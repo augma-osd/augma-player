@@ -1,0 +1,6 @@
+Package: augma-player
+Version: 0.1.0
+Architecture: @ARCH@
+Maintainer: huggy <augma@huggy.moe>
+Depends: libmpv2, libwayland-client0, libwayland-egl1, libegl1, libgles2, libglib2.0-0, libjson-c5, libcurl4
+Description: Resident MPEG-TS player for Augma
