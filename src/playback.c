@@ -427,7 +427,7 @@ int run_session_worker(int control_fd, int reply_fd)
     mpv_set_option_string(mpv, "sub-auto", "no");
     mpv_set_option_string(mpv, "sid", "no");
     mpv_set_option_string(mpv, "vo", "libmpv");
-    mpv_set_option_string(mpv, "keep-open", "yes");
+    mpv_set_option_string(mpv, "keep-open", url ? "no" : "yes");
     if (getenv("AUGMA_PLAYER_DESKTOP")) {
         mpv_set_option_string(mpv, "osc", "no");
         mpv_set_option_string(mpv, "input-default-bindings", "yes");
@@ -581,8 +581,16 @@ int run_session_worker(int control_fd, int reply_fd)
                 mpv_event_end_file *end = ev->data;
                 if (end->reason == MPV_END_FILE_REASON_STOP) continue;
                 if (end->reason == MPV_END_FILE_REASON_ERROR) result = 1;
-                if (live && first && !stalled)
+                if (url && end->reason == MPV_END_FILE_REASON_EOF &&
+                    !input_has_error(s.input) && input_bytes_received(s.input) > 0) {
+                    AugmaPctlError err;
+                    memset(&err, 0, sizeof(err));
+                    snprintf(err.code, sizeof(err.code), "ERR_STREAM_EOF");
+                    snprintf(err.detail, sizeof(err.detail), "live stream ended");
+                    (void)augma_reply_send(reply_fd, AUGMA_PCTL_STREAM_ERROR, seq, &err, sizeof(err));
+                } else if (live && first && !stalled) {
                     (void)augma_reply_send(reply_fd, AUGMA_PCTL_VIDEO_STALLED, seq, NULL, 0);
+                }
                 goto done;
             }
         }

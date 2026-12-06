@@ -49,6 +49,17 @@ emit(struct ts_sideband *s)
     (void)augma_sideband_write(s->fd, &b, sizeof(b));
     (void)augma_sideband_write(s->fd, s->pes + off, s->pn - off);
 }
+static int
+caption_priority(unsigned tag)
+{
+    if (tag == 0x30)
+	return 3;
+    if (tag >= 0x31 && tag <= 0x37)
+	return 2;
+    if (tag == 0xff)
+	return 1;
+    return 0;
+}
 static void
 section_complete(struct ts_sideband *s, struct section *b, int map)
 {
@@ -108,11 +119,13 @@ section_complete(struct ts_sideband *s, struct section *b, int map)
     if (p[0] != 2 || end < 12 || ((p[3] << 8) | p[4]) != s->program)
 	return;
     unsigned	    video = 0, caption = 0, audio[16], tags[16], count = 0;
+    int		    caption_prio = 0;
     uint8_t	    data[1024] = {0};
     size_t	    i = 12 + ((p[10] & 15) << 8) + p[11];
     for (; i + 5 <= end;) {
 	unsigned	type = p[i], pid = ((p[i + 1] & 31) << 8) | p[i + 2],
 			tag = 0xff;
+	int		is_b24 = 0;
 	size_t		n = ((p[i + 3] & 15) << 8) | p[i + 4];
 	i += 5;
 	if (i + n > end)
@@ -126,9 +139,17 @@ section_complete(struct ts_sideband *s, struct section *b, int map)
 	    if (p[j] == 0x52 && len >= 1)
 		tag = p[j + 2];
 	    if (type == 6 && p[j] == 0xfd && len >= 2 && p[j + 2] == 0 && p[j + 3] == 8)
-		caption = pid;
+		is_b24 = 1;
 	    j += 2 + len;
-	} if ((type == 2 || type == 27) && (!video || tag == 0))
+	}
+	if (is_b24) {
+	    int		    prio = caption_priority(tag);
+	    if (prio > caption_prio) {
+		caption = pid;
+		caption_prio = prio;
+	    }
+	}
+	if ((type == 2 || type == 27) && (!video || tag == 0))
 	    video = pid;
 	if (type == 0x0f && count < 16) {
 	    audio[count] = pid;

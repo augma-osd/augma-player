@@ -18,7 +18,7 @@ struct http_input {
 	size_t offset, length;
 	unsigned char *dest;
 	size_t capacity, written;
-	int paused, done, failed;
+	int paused, done, failed, error_sent;
 	int fd, control_fd;
 	int format_error;
 	char expected[64];
@@ -179,20 +179,40 @@ ssize_t input_read(struct http_input *h, void *buf, size_t size)
 	}
 	h->dest = NULL;
 	if (!h->written) {
+		long status = 0;
+		curl_off_t connect_us = 0;
+		curl_easy_getinfo(h->easy, CURLINFO_RESPONSE_CODE, &status);
+		curl_easy_getinfo(h->easy, CURLINFO_CONNECT_TIME_T, &connect_us);
+		int no_signal = !h->format_error && h->total == 0 && (status == 200 || connect_us > 0) &&
+			(!h->failed || h->result == CURLE_OPERATION_TIMEDOUT);
+		if (no_signal) {
+			h->failed = 1;
+			if (!h->error_sent) {
+				h->error_sent = 1;
+				AugmaPctlError err;
+				memset(&err, 0, sizeof(err));
+				snprintf(err.code, sizeof(err.code), "ERR_NO_SIGNAL");
+				snprintf(err.detail, sizeof(err.detail), "no broadcast data received from tuner");
+				(void)augma_reply_send(h->control_fd, AUGMA_PCTL_STREAM_ERROR, h->seq, &err, sizeof(err));
+			}
+			errno = EIO;
+			return -1;
+		}
 		if (h->failed) {
-			long status = 0;
-			curl_easy_getinfo(h->easy, CURLINFO_RESPONSE_CODE, &status);
-			const char *code = h->format_error ? "ERR_STREAM_FORMAT_UNSUPPORTED" :
-				status == 503 ? "ERR_NO_TUNER_AVAILABLE" :
-				status == 404 ? "ERR_CH_NOT_FOUND" :
-				status >= 400 ? "ERR_TUNER_HTTP" :
-				(h->result == CURLE_COULDNT_CONNECT || h->result == CURLE_COULDNT_RESOLVE_HOST ||
-				 (h->result == CURLE_OPERATION_TIMEDOUT && status != 200)) ? "ERR_TUNER_UNREACHABLE" : "ERR_STREAM_OPEN";
-			AugmaPctlError err;
-			memset(&err, 0, sizeof(err));
-			snprintf(err.code, sizeof(err.code), "%s", code);
-			snprintf(err.detail, sizeof(err.detail), "HTTP %ld %s", status, curl_easy_strerror(h->result));
-			(void)augma_reply_send(h->control_fd, AUGMA_PCTL_STREAM_ERROR, h->seq, &err, sizeof(err));
+			if (!h->error_sent) {
+				h->error_sent = 1;
+				const char *code = h->format_error ? "ERR_STREAM_FORMAT_UNSUPPORTED" :
+					status == 503 ? "ERR_NO_TUNER_AVAILABLE" :
+					status == 404 ? "ERR_CH_NOT_FOUND" :
+					status >= 400 ? "ERR_TUNER_HTTP" :
+					(h->result == CURLE_COULDNT_CONNECT || h->result == CURLE_COULDNT_RESOLVE_HOST ||
+					 (h->result == CURLE_OPERATION_TIMEDOUT && status != 200)) ? "ERR_TUNER_UNREACHABLE" : "ERR_STREAM_OPEN";
+				AugmaPctlError err;
+				memset(&err, 0, sizeof(err));
+				snprintf(err.code, sizeof(err.code), "%s", code);
+				snprintf(err.detail, sizeof(err.detail), "HTTP %ld %s", status, curl_easy_strerror(h->result));
+				(void)augma_reply_send(h->control_fd, AUGMA_PCTL_STREAM_ERROR, h->seq, &err, sizeof(err));
+			}
 			errno = EIO;
 			return -1;
 		}
@@ -206,6 +226,16 @@ ssize_t input_read(struct http_input *h, void *buf, size_t size)
 		h->notified = 1;
 	}
 	return (ssize_t)n;
+}
+
+size_t input_bytes_received(const struct http_input *h)
+{
+	return h ? h->total : 0;
+}
+
+int input_has_error(const struct http_input *h)
+{
+	return h ? h->failed : 0;
 }
 
 void input_close(struct http_input *h)
