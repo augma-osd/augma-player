@@ -1,5 +1,6 @@
 CC ?= cc
 UNAME := $(shell uname -s)
+PREFIX ?= /usr
 DTV_ROOT ?= $(abspath ../../dtv)
 AUGMA_PROTOCOL_DIR ?= $(abspath ../augma-protocol)
 PKGS = mpv libcurl
@@ -38,7 +39,7 @@ ARCH = $(shell dpkg --print-architecture)
 HEADERS = $(wildcard src/*.h)
 WAYLAND_PROTOCOLS = $(shell pkg-config --variable=pkgdatadir wayland-protocols)
 
-.PHONY: all deb clean
+.PHONY: all install deb clean
 build:
 	mkdir -p build
 build/augma-protocol-ctl.o: $(AUGMA_PROTOCOL_DIR)/src/ctl.c | build
@@ -62,14 +63,16 @@ build/augma-player-launcher: ui/mac_launcher.mm ui/transport_unix.cpp ui/transpo
 	$(CXX) -std=c++17 -fobjc-arc $(PROTO_CFLAGS) ui/mac_launcher.mm ui/transport_unix.cpp $(PROTO_CTL_OBJS) -framework Cocoa $(PROTO_LIBS) -o $@
 app: build/augma-player build/augma-player-launcher ui/MainMenu.xib
 	python3 tools/bundle-macos.py
+install: all
+	mkdir -p $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/share/applications $(DESTDIR)$(PREFIX)/share/mime/packages
+	install -m 755 build/augma-player $(DESTDIR)$(PREFIX)/bin/augma-player
+	install -m 755 build/augma-player-ui $(DESTDIR)$(PREFIX)/bin/augma-player-ui
+	install -m 644 packaging/augma-player.desktop $(DESTDIR)$(PREFIX)/share/applications/augma-player.desktop
+	install -m 644 packaging/augma-player.xml $(DESTDIR)$(PREFIX)/share/mime/packages/augma-player.xml
 deb: all tlv-deb
-	mkdir -p build/deb/DEBIAN build/deb/usr/bin dist
-	mkdir -p build/deb/usr/share/applications build/deb/usr/share/mime/packages
-	cp packaging/augma-player.desktop build/deb/usr/share/applications/
-	cp packaging/augma-player.xml build/deb/usr/share/mime/packages/
+	mkdir -p build/deb/DEBIAN dist
+	DESTDIR=$(CURDIR)/build/deb PREFIX=/usr $(MAKE) install
 	sed 's/@ARCH@/$(ARCH)/' packaging/control > build/deb/DEBIAN/control
-	cp build/augma-player build/deb/usr/bin/augma-player
-	cp build/augma-player-ui build/deb/usr/bin/augma-player-ui
 	dpkg-deb --build --root-owner-group build/deb dist/augma-player_0.1.0_$(ARCH).deb
 tlv-deb:
 	mkdir -p build/tlv-deb/DEBIAN dist
