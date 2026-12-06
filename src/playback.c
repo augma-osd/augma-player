@@ -447,7 +447,7 @@ int run_session_worker(int control_fd, int reply_fd)
 
     result = 0;
     int first = 0, stalled = 0;
-    int64_t last = now_us(), clock_next = 0;
+    int64_t last = now_us(), clock_next = 0, scrambled_since = 0;
     struct audio_selection audio_selection = {0};
 
     for (;;) {
@@ -542,6 +542,26 @@ int run_session_worker(int control_fd, int reply_fd)
             }
             clock_next = now + 250000;
             if (live) live_catch_up(mpv);
+            if (live && !first) {
+                uint64_t scrambled = 0, clear = 0;
+                if (s.tlv && s.tlv_sideband) tlv_sideband_scrambling(s.tlv_sideband, &scrambled, &clear);
+                else if (s.sideband) ts_sideband_scrambling(s.sideband, &scrambled, &clear);
+                if (scrambled > 0 && clear == 0) {
+                    if (!scrambled_since) scrambled_since = now;
+                    if (scrambled >= 10 && now - scrambled_since >= 2500000) {
+                        AugmaPctlError err;
+                        memset(&err, 0, sizeof(err));
+                        snprintf(err.code, sizeof(err.code), "ERR_SCRAMBLED");
+                        snprintf(err.detail, sizeof(err.detail),
+                                 "broadcast stream is scrambled and cannot be decrypted");
+                        (void)augma_reply_send(reply_fd, AUGMA_PCTL_STREAM_ERROR, seq, &err, sizeof(err));
+                        result = 0;
+                        goto done;
+                    }
+                } else {
+                    scrambled_since = 0;
+                }
+            }
         }
 
         if (frame) {
@@ -580,6 +600,21 @@ int run_session_worker(int control_fd, int reply_fd)
             if (ev->event_id == MPV_EVENT_END_FILE) {
                 mpv_event_end_file *end = ev->data;
                 if (end->reason == MPV_END_FILE_REASON_STOP) continue;
+                uint64_t scrambled = 0, clear = 0;
+                if (live && !first) {
+                    if (s.tlv && s.tlv_sideband) tlv_sideband_scrambling(s.tlv_sideband, &scrambled, &clear);
+                    else if (s.sideband) ts_sideband_scrambling(s.sideband, &scrambled, &clear);
+                }
+                if (live && !first && scrambled > 0 && clear == 0 && !input_has_error(s.input)) {
+                    AugmaPctlError err;
+                    memset(&err, 0, sizeof(err));
+                    snprintf(err.code, sizeof(err.code), "ERR_SCRAMBLED");
+                    snprintf(err.detail, sizeof(err.detail),
+                             "broadcast stream is scrambled and cannot be decrypted");
+                    (void)augma_reply_send(reply_fd, AUGMA_PCTL_STREAM_ERROR, seq, &err, sizeof(err));
+                    result = 0;
+                    goto done;
+                }
                 if (end->reason == MPV_END_FILE_REASON_ERROR) result = 1;
                 if (url && end->reason == MPV_END_FILE_REASON_EOF &&
                     !input_has_error(s.input) && input_bytes_received(s.input) > 0) {

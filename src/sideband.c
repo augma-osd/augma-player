@@ -23,6 +23,8 @@ struct ts_sideband {
     int64_t	    epoch;
     uint64_t	    last;
     int		    have_pts;
+    uint64_t	    av_clear_pkts;
+    uint64_t	    av_scrambled_pkts;
     void	    (*broadcast) (void *, const uint8_t *, size_t);
     void	   *opaque;
 };
@@ -111,6 +113,7 @@ section_complete(struct ts_sideband *s, struct section *b, int map)
 		s->caption = s->video = s->pcr = 0;
 		s->pn = s->expected = 0;
 		s->cc = -1;
+		s->av_clear_pkts = s->av_scrambled_pkts = 0;
 		memset(s->data, 0, sizeof(s->data));
 	    } s->program = chosen;
 	    s->pmt = pid;
@@ -234,6 +237,19 @@ packet(struct ts_sideband *s, const uint8_t * p)
     }
     if (!(af & 1))
 	return;
+    {
+	int		    is_av = (s->video && pid == s->video);
+	for (unsigned k = 0; !is_av && k < s->audio_count; k++)
+	    if (pid == s->audio[k])
+		is_av = 1;
+	if (is_av) {
+	    unsigned	    tsc = (p[3] >> 6) & 3u;
+	    if (tsc >= 2u)
+		s->av_scrambled_pkts++;
+	    else if (tsc == 0u)
+		s->av_clear_pkts++;
+	}
+    }
     size_t	    off = 4;
     if (af == 3)
 	off += 1 + p[4];
@@ -358,4 +374,12 @@ int		ts_sideband_video_pid(struct ts_sideband *s){
     int		    pid = s->video;
     pthread_mutex_unlock(&s->mutex);
     return pid;
+}
+void		ts_sideband_scrambling(struct ts_sideband *s, uint64_t *scrambled_pkts, uint64_t *clear_pkts){
+    pthread_mutex_lock(&s->mutex);
+    if (scrambled_pkts)
+	*scrambled_pkts = s->av_scrambled_pkts;
+    if (clear_pkts)
+	*clear_pkts = s->av_clear_pkts;
+    pthread_mutex_unlock(&s->mutex);
 }

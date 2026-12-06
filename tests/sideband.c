@@ -107,9 +107,59 @@ static void test_arib_component_tag_priority(void)
     ts_sideband_destroy(s); close(fd[0]); close(fd[1]);
 }
 
+static void test_ts_scrambling_detection(void)
+{
+    struct ts_sideband *s = ts_sideband_create(-1, 191, NULL, NULL);
+    assert(s);
+    unsigned char pat[] = {0, 0x00, 0xb0, 0x0d, 0, 1, 0xc1, 0, 0, 0, 191, 0xe1, 0x01, 0, 0, 0, 0};
+    /* PMT: MPEG2 video PID 0x111, AAC audio PID 0x112 */
+    unsigned char pmt[] = {
+        0, 0x02, 0xb0, 0x17, 0, 191, 0xc1, 0, 0, 0xe1, 0x11, 0xf0, 0,
+        0x02, 0xe1, 0x11, 0xf0, 0,
+        0x0f, 0xe1, 0x12, 0xf0, 0,
+        0, 0, 0, 0
+    };
+    send_packet(s, 0, pat, sizeof(pat));
+    send_packet(s, 0x101, pmt, sizeof(pmt));
+
+    /* Adaptation-field-only PCR packet on video PID (tsc=0, af=2 -> no payload): must NOT count as clear */
+    unsigned char af_only[188];
+    memset(af_only, 0xff, sizeof(af_only));
+    af_only[0] = 0x47; af_only[1] = 0x01; af_only[2] = 0x11; af_only[3] = 0x20; af_only[4] = 183; af_only[5] = 0x10;
+    ts_sideband_feed(s, af_only, sizeof(af_only));
+
+    /* Scrambled video (tsc=2) and audio (tsc=3) payload packets */
+    unsigned char scr_v[188], scr_a[188];
+    memset(scr_v, 0xaa, sizeof(scr_v));
+    scr_v[0] = 0x47; scr_v[1] = 0x01; scr_v[2] = 0x11; scr_v[3] = 0x90; /* tsc=2, payload only */
+    memset(scr_a, 0xbb, sizeof(scr_a));
+    scr_a[0] = 0x47; scr_a[1] = 0x01; scr_a[2] = 0x12; scr_a[3] = 0xd0; /* tsc=3, payload only */
+    for (int i = 0; i < 12; i++) {
+        ts_sideband_feed(s, scr_v, sizeof(scr_v));
+        ts_sideband_feed(s, scr_a, sizeof(scr_a));
+    }
+
+    uint64_t scrambled = 0, clear = 0;
+    ts_sideband_scrambling(s, &scrambled, &clear);
+    assert(scrambled == 24 && clear == 0);
+
+    /* Once a clear payload packet arrives, clear_pkts increments */
+    unsigned char clr_v[188];
+    memset(clr_v, 0x00, sizeof(clr_v));
+    clr_v[0] = 0x47; clr_v[1] = 0x01; clr_v[2] = 0x11; clr_v[3] = 0x10; /* tsc=0, payload only */
+    ts_sideband_feed(s, clr_v, sizeof(clr_v));
+    ts_sideband_scrambling(s, &scrambled, &clear);
+    assert(scrambled == 24 && clear == 1);
+
+    printf("TS scrambling detection OK (scrambled=%llu clear=%llu)\n",
+           (unsigned long long)scrambled, (unsigned long long)clear);
+    ts_sideband_destroy(s);
+}
+
 int main(void)
 {
     test_untagged_fallback();
     test_arib_component_tag_priority();
+    test_ts_scrambling_detection();
     return 0;
 }
