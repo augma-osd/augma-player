@@ -33,6 +33,8 @@ struct renderer {
     PlayerWindowDelegate *delegate;
     BOOL desktop;
     BOOL sized;
+    BOOL hidden;
+    BOOL hidden_dirty;
     NSTimeInterval lightsUntil;
     int64_t width, height;
 };
@@ -159,14 +161,38 @@ int render_dispatch(struct renderer *r, int timeout_ms)
                 }
             }
         }
-        if (!(mpv_render_context_update(r->mpv) & MPV_RENDER_UPDATE_FRAME)) return 0;
+        int updated = (mpv_render_context_update(r->mpv) & MPV_RENDER_UPDATE_FRAME) != 0;
+        if (!updated && !r->hidden_dirty) return 0;
         mpv_render_frame_info info = {0};
-        mpv_render_param query = { MPV_RENDER_PARAM_NEXT_FRAME_INFO, &info };
-        if (mpv_render_context_get_info(r->mpv, query) < 0) return -1;
+        if (updated) {
+            mpv_render_param query = { MPV_RENDER_PARAM_NEXT_FRAME_INFO, &info };
+            if (mpv_render_context_get_info(r->mpv, query) < 0) return -1;
+        }
         [[r->view openGLContext] makeCurrentContext];
         [[r->view openGLContext] update];
         NSRect pixels = [r->view convertRectToBacking:[r->view bounds]];
         mpv_opengl_fbo fbo = { .fbo = 0, .w = (int)pixels.size.width, .h = (int)pixels.size.height };
+        if (r->hidden) {
+            if (updated) {
+                int skip = 1;
+                mpv_render_param params[] = {
+                    { MPV_RENDER_PARAM_OPENGL_FBO, &fbo },
+                    { MPV_RENDER_PARAM_SKIP_RENDERING, &skip }, { 0 }
+                };
+                if (mpv_render_context_render(r->mpv, params) < 0) return -1;
+            }
+            if (r->hidden_dirty || updated) {
+                glViewport(0, 0, fbo.w, fbo.h);
+                glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+                glClear(GL_COLOR_BUFFER_BIT);
+                [[r->view openGLContext] flushBuffer];
+                r->hidden_dirty = NO;
+            }
+            if (updated) mpv_render_context_report_swap(r->mpv);
+            return updated && (info.flags & MPV_RENDER_FRAME_INFO_PRESENT) &&
+                !(info.flags & (MPV_RENDER_FRAME_INFO_REDRAW | MPV_RENDER_FRAME_INFO_REPEAT));
+        }
+        r->hidden_dirty = NO;
         int flip = 1;
         mpv_render_param params[] = {
             { MPV_RENDER_PARAM_OPENGL_FBO, &fbo },
@@ -175,13 +201,14 @@ int render_dispatch(struct renderer *r, int timeout_ms)
         if (mpv_render_context_render(r->mpv, params) < 0) return -1;
         [[r->view openGLContext] flushBuffer];
         mpv_render_context_report_swap(r->mpv);
-        return (info.flags & MPV_RENDER_FRAME_INFO_PRESENT) &&
+        return updated && (info.flags & MPV_RENDER_FRAME_INFO_PRESENT) &&
             !(info.flags & (MPV_RENDER_FRAME_INFO_REDRAW | MPV_RENDER_FRAME_INFO_REPEAT));
     }
 }
 
 void render_rect(struct renderer *r, int x, int y, int w, int h, int cw, int ch)
 {
+    if (!r || r->desktop) return;
     NSRect screen = [[r->window screen] frame];
     NSRect rect = screen;
     if (w > 0 && h > 0 && cw > 0 && ch > 0) {
@@ -190,6 +217,16 @@ void render_rect(struct renderer *r, int x, int y, int w, int h, int cw, int ch)
             screen.size.width * w / cw, screen.size.height * h / ch);
     }
     [r->window setFrame:rect display:YES];
+}
+
+void render_set_hidden(struct renderer *r, int hidden)
+{
+    if (!r || r->desktop) return;
+    BOOL h = hidden ? YES : NO;
+    if (r->hidden != h) {
+        r->hidden = h;
+        r->hidden_dirty = YES;
+    }
 }
 
 void render_destroy(struct renderer *r)

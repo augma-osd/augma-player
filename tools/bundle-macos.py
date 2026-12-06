@@ -7,6 +7,7 @@ import subprocess
 from pathlib import Path
 
 root = Path(__file__).resolve().parent.parent
+dtv_root = Path(os.environ.get('DTV_ROOT', str(root / '../../dtv'))).resolve()
 app = root / 'dist/Augma Player.app/Contents'
 mac, libs = app / 'MacOS', app / 'Frameworks'
 mac.mkdir(parents=True, exist_ok=True)
@@ -17,7 +18,7 @@ libs.mkdir(parents=True, exist_ok=True)
 subprocess.check_call(['ibtool', '--compile', str(app / 'Resources/MainMenu.nib'), str(root / 'ui/MainMenu.xib')])
 sources = [('Augma Player', root / 'build/augma-player-launcher'),
            ('augma-player', root / 'build/augma-player'),
-           ('tlvdemux', root / '../tlvdemux/build/tlvdemux')]
+           ('tlvdemux', dtv_root / 'tlvdemux/build/tlvdemux')]
 for name, source in sources:
     shutil.copy2(source, mac / name)
 plist = {'CFBundleName': 'Augma Player', 'CFBundleDisplayName': 'Augma Player',
@@ -53,7 +54,7 @@ def process(path, original):
         if ref.startswith('@rpath/'):
             name = ref[len('@rpath/'):]
             candidates = [Path(p.replace('@loader_path', str(original.parent)).replace('@executable_path', str(original.parent))) / name for p in rpaths]
-            candidates += [root / '../libaribtlv/build-split' / name, root / '../tlvdemux/build' / name]
+            candidates += [dtv_root / 'libaribtlv/build-split' / name, dtv_root / 'tlvdemux/build' / name]
             source = next(p for p in candidates if p.exists())
         elif ref.startswith('@loader_path/'):
             source = original.parent / ref[len('@loader_path/'):]

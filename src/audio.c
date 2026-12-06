@@ -1,15 +1,18 @@
 #include "audio.h"
+#include "playback.h"
 #include "sideband.h"
-#include <stdio.h>
+#include <augma/protocol/player_ctl.h>
 #include <string.h>
-#include <sys/socket.h>
 
-static void report(int fd, const char *kind, int value, int total)
+static void report_audio(int fd, uint32_t seq, uint16_t index, uint16_t count)
 {
-    char msg[64];
-    int n = total < 0 ? snprintf(msg, sizeof(msg), "%s %d\n", kind, value)
-                      : snprintf(msg, sizeof(msg), "%s %d %d\n", kind, value, total);
-    send(fd, msg, n, MSG_DONTWAIT | MSG_NOSIGNAL);
+    AugmaPctlAudioStatus st = { .index = index, .count = count };
+    (void)augma_reply_send(fd, AUGMA_PCTL_AUDIO_STATUS, seq, &st, sizeof(st));
+}
+
+static void report_mono(int fd, uint32_t seq, uint32_t mode)
+{
+    (void)augma_reply_send(fd, AUGMA_PCTL_AUDIO_MONO, seq, &mode, sizeof(mode));
 }
 
 static int track_id(mpv_handle *mpv, int pid)
@@ -25,8 +28,8 @@ static int track_id(mpv_handle *mpv, int pid)
             for (int j = 0; j < entry->u.list->num; j++) {
                 const char *key = entry->u.list->keys[j];
                 mpv_node *v = &entry->u.list->values[j];
-                if (!strcmp(key, "id") && v->format == MPV_FORMAT_INT64) id = v->u.int64;
-                if (!strcmp(key, "src-id") && v->format == MPV_FORMAT_INT64) source = v->u.int64;
+                if (!strcmp(key, "id") && v->format == MPV_FORMAT_INT64) id = (int)v->u.int64;
+                if (!strcmp(key, "src-id") && v->format == MPV_FORMAT_INT64) source = (int)v->u.int64;
                 if (!strcmp(key, "type") && v->format == MPV_FORMAT_STRING) audio = !strcmp(v->u.string, "audio");
             }
             if (audio && source == pid) { result = id; break; }
@@ -36,17 +39,17 @@ static int track_id(mpv_handle *mpv, int pid)
     return result;
 }
 
-void audio_report_initial(struct audio_selection *s, struct ts_sideband *ts, int fd)
+void audio_report_initial(struct audio_selection *s, struct ts_sideband *ts, int fd, uint32_t seq)
 {
     int total = ts_sideband_audio(ts, -1, NULL, NULL);
-    if (total) report(fd, "AUDIO", s->index + 1, total);
+    if (total > 0) report_audio(fd, seq, (uint16_t)(s->index + 1), (uint16_t)total);
 }
 
-void audio_next(struct audio_selection *s, mpv_handle *mpv, struct ts_sideband *ts, int fd)
+void audio_next(struct audio_selection *s, mpv_handle *mpv, struct ts_sideband *ts, int fd, uint32_t seq)
 {
     int pid, dual;
     int total = ts_sideband_audio(ts, s->index, &pid, &dual);
-    if (!total) { report(fd, "AUDIO", 0, 0); return; }
+    if (total <= 0) { report_audio(fd, seq, 0, 0); return; }
     if (dual && s->mode < 2) s->mode++;
     else if (total > 1) {
         s->index = (s->index + 1) % total;
@@ -54,10 +57,11 @@ void audio_next(struct audio_selection *s, mpv_handle *mpv, struct ts_sideband *
         s->mode = dual ? 1 : 0;
         int64_t id = track_id(mpv, pid);
         if (id < 0 || mpv_set_property(mpv, "aid", MPV_FORMAT_INT64, &id) < 0) return;
-        report(fd, "AUDIO", s->index + 1, total);
+        report_audio(fd, seq, (uint16_t)(s->index + 1), (uint16_t)total);
     } else if (dual) s->mode = 0;
-    else { report(fd, "AUDIO", 1, 1); return; }
+    else { report_audio(fd, seq, 1, 1); return; }
     const char *filter = s->mode == 1 ? "lavfi=[pan=stereo|c0=c0|c1=c0]" :
                          s->mode == 2 ? "lavfi=[pan=stereo|c0=c1|c1=c1]" : "";
-    if (mpv_set_property_string(mpv, "af", filter) >= 0 && dual) report(fd, "MONO", s->mode, -1);
+    if (mpv_set_property_string(mpv, "af", filter) >= 0 && dual)
+        report_mono(fd, seq, (uint32_t)s->mode);
 }

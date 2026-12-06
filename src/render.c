@@ -23,6 +23,7 @@ struct renderer {
     EGLSurface egl_surface;
     mpv_render_context *mpv;
     int width, height, output_width, output_height, configured;
+    int hidden, hidden_dirty;
 };
 
 static void global(void *data, struct wl_registry *registry, uint32_t name,
@@ -108,10 +109,33 @@ int render_dispatch(struct renderer *r, int timeout_ms)
     wl_display_flush(r->display);
     struct pollfd fd = { .fd = wl_display_get_fd(r->display), .events = POLLIN };
     if (poll(&fd, 1, timeout_ms) > 0 && wl_display_dispatch(r->display) < 0) return -1;
-    if (!(mpv_render_context_update(r->mpv) & MPV_RENDER_UPDATE_FRAME)) return 0;
+    int updated = (mpv_render_context_update(r->mpv) & MPV_RENDER_UPDATE_FRAME) != 0;
+    if (!updated && !r->hidden_dirty) return 0;
     mpv_render_frame_info info = {0};
-    mpv_render_param query = { MPV_RENDER_PARAM_NEXT_FRAME_INFO, &info };
-    if (mpv_render_context_get_info(r->mpv, query) < 0) return -1;
+    if (updated) {
+        mpv_render_param query = { MPV_RENDER_PARAM_NEXT_FRAME_INFO, &info };
+        if (mpv_render_context_get_info(r->mpv, query) < 0) return -1;
+    }
+    if (r->hidden) {
+        if (updated) {
+            int skip = 1;
+            mpv_opengl_fbo fbo = { .fbo = 0, .w = r->width, .h = r->height };
+            mpv_render_param params[] = { { MPV_RENDER_PARAM_OPENGL_FBO, &fbo },
+                                           { MPV_RENDER_PARAM_SKIP_RENDERING, &skip }, { 0 } };
+            mpv_render_context_render(r->mpv, params);
+        }
+        if (r->hidden_dirty || updated) {
+            glViewport(0, 0, r->width, r->height);
+            glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            if (!eglSwapBuffers(r->egl, r->egl_surface)) return -1;
+            r->hidden_dirty = 0;
+        }
+        if (updated) mpv_render_context_report_swap(r->mpv);
+        return updated && (info.flags & MPV_RENDER_FRAME_INFO_PRESENT) &&
+               !(info.flags & (MPV_RENDER_FRAME_INFO_REDRAW | MPV_RENDER_FRAME_INFO_REPEAT));
+    }
+    r->hidden_dirty = 0;
     mpv_opengl_fbo fbo = { .fbo = 0, .w = r->width, .h = r->height };
     int flip = 1;
     mpv_render_param params[] = { { MPV_RENDER_PARAM_OPENGL_FBO, &fbo },
@@ -119,7 +143,7 @@ int render_dispatch(struct renderer *r, int timeout_ms)
     mpv_render_context_render(r->mpv, params);
     if (!eglSwapBuffers(r->egl, r->egl_surface)) return -1;
     mpv_render_context_report_swap(r->mpv);
-    return (info.flags & MPV_RENDER_FRAME_INFO_PRESENT) &&
+    return updated && (info.flags & MPV_RENDER_FRAME_INFO_PRESENT) &&
            !(info.flags & (MPV_RENDER_FRAME_INFO_REDRAW | MPV_RENDER_FRAME_INFO_REPEAT));
 }
 void render_set_timeline(struct renderer *r, const struct recording_timeline *timeline)
@@ -139,6 +163,15 @@ void render_rect(struct renderer *r, int x, int y, int w, int h, int cw, int ch)
         zwlr_layer_surface_v1_set_size(r->layer, w * r->output_width / cw, h * r->output_height / ch);
     }
     wl_surface_commit(r->surface);
+}
+void render_set_hidden(struct renderer *r, int hidden)
+{
+    if (!r || r->desktop) return;
+    int h = hidden ? 1 : 0;
+    if (r->hidden != h) {
+        r->hidden = h;
+        r->hidden_dirty = 1;
+    }
 }
 void render_destroy(struct renderer *r)
 {

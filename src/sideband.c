@@ -1,5 +1,5 @@
 #include "sideband.h"
-#include "common/sideband.h"
+#include <augma/protocol/sideband.h>
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
@@ -43,11 +43,11 @@ emit(struct ts_sideband *s)
 	    e -= 1LL << 33;
     }
     size_t	    off = 9 + s->pes[8];
-    struct sideband_b24 b = {(p + e) / 90};
-    struct sideband_header h = {SIDEBAND_B24, sizeof(b) + s->pn - off};
-    sideband_write(s->fd, &h, sizeof(h));
-    sideband_write(s->fd, &b, sizeof(b));
-    sideband_write(s->fd, s->pes + off, s->pn - off);
+    AugmaSbB24      b = {(int64_t)((p + e) / 90)};
+    AugmaSidebandHdr h = {AUGMA_SB_B24, (uint32_t)(sizeof(b) + s->pn - off)};
+    (void)augma_sideband_write(s->fd, &h, sizeof(h));
+    (void)augma_sideband_write(s->fd, &b, sizeof(b));
+    (void)augma_sideband_write(s->fd, s->pes + off, s->pn - off);
 }
 static void
 section_complete(struct ts_sideband *s, struct section *b, int map)
@@ -206,9 +206,9 @@ packet(struct ts_sideband *s, const uint8_t * p)
 	} if (s->broadcast)
 	    s->broadcast(s->opaque, q, 188);
 	if (pid == 0x14 && s->fd >= 0) {
-	    struct sideband_header h = {SIDEBAND_TS, 188};
-	    sideband_write(s->fd, &h, sizeof(h));
-	    sideband_write(s->fd, q, 188);
+	    AugmaSidebandHdr h = {AUGMA_SB_TS, 188};
+	    (void)augma_sideband_write(s->fd, &h, sizeof(h));
+	    (void)augma_sideband_write(s->fd, q, 188);
 	}
     }
     if (!(af & 1))
