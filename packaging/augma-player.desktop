@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Augma Player
+Exec=augma-player-ui %f
+Terminal=false
+Categories=AudioVideo;Player;Video;
+MimeType=video/mp2t;video/vnd.dlna.mpeg-tts;application/x-augma-tlv;

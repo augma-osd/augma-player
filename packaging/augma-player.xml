@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-augma-tlv">
+    <comment>TLV broadcast recording</comment>
+    <glob pattern="*.tlv" weight="40"/>
+    <glob pattern="*.mmts" weight="40"/>
+  </mime-type>
+  <mime-type type="video/vnd.dlna.mpeg-tts">
+    <glob pattern="*.m2ts" weight="40"/>
+  </mime-type>
+</mime-info>

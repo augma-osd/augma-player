@@ -1,0 +1,6 @@
+Package: augma-tlv-runtime
+Version: 0.1.0
+Architecture: @ARCH@
+Maintainer: Augma
+Depends: libc6, libstdc++6, zlib1g
+Description: TLV demuxer and ARIB transport libraries for Augma

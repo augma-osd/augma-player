@@ -1,4 +1,5 @@
 #include "render.h"
+#include "render_desktop.h"
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
 #include <wayland-client.h>
 #include <wayland-egl.h>
@@ -10,6 +11,7 @@
 #include <string.h>
 
 struct renderer {
+    struct desktop_renderer *desktop;
     struct wl_display *display;
     struct wl_compositor *compositor;
     struct zwlr_layer_shell_v1 *shell;
@@ -56,6 +58,12 @@ struct renderer *render_create(mpv_handle *mpv)
 {
     struct renderer *r = calloc(1, sizeof(*r));
     if (!r) return NULL;
+    const char *desktop = getenv("AUGMA_PLAYER_DESKTOP");
+    if (desktop && !strcmp(desktop, "1")) {
+        r->desktop = desktop_create(mpv);
+        if (!r->desktop) { free(r); return NULL; }
+        return r;
+    }
     r->display = wl_display_connect(NULL);
     if (!r->display) goto fail;
     struct wl_registry *registry = wl_display_get_registry(r->display);
@@ -95,6 +103,7 @@ fail:
 
 int render_dispatch(struct renderer *r, int timeout_ms)
 {
+    if (r->desktop) return desktop_dispatch(r->desktop, timeout_ms);
     if (wl_display_dispatch_pending(r->display) < 0 || r->configured < 0) return -1;
     wl_display_flush(r->display);
     struct pollfd fd = { .fd = wl_display_get_fd(r->display), .events = POLLIN };
@@ -113,8 +122,13 @@ int render_dispatch(struct renderer *r, int timeout_ms)
     return (info.flags & MPV_RENDER_FRAME_INFO_PRESENT) &&
            !(info.flags & (MPV_RENDER_FRAME_INFO_REDRAW | MPV_RENDER_FRAME_INFO_REPEAT));
 }
+void render_set_timeline(struct renderer *r, const struct recording_timeline *timeline)
+{
+    if (r->desktop) desktop_set_timeline(r->desktop, timeline);
+}
 void render_rect(struct renderer *r, int x, int y, int w, int h, int cw, int ch)
 {
+    if (r->desktop) return;
     if (w <= 0 || h <= 0 || cw <= 0 || ch <= 0) {
         zwlr_layer_surface_v1_set_anchor(r->layer, 15);
         zwlr_layer_surface_v1_set_margin(r->layer, 0, 0, 0, 0);
@@ -129,6 +143,7 @@ void render_rect(struct renderer *r, int x, int y, int w, int h, int cw, int ch)
 void render_destroy(struct renderer *r)
 {
     if (!r) return;
+    if (r->desktop) { desktop_destroy(r->desktop); free(r); return; }
     if (r->mpv) mpv_render_context_free(r->mpv);
     if (r->egl) {
         eglMakeCurrent(r->egl, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);

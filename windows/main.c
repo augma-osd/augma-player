@@ -1,0 +1,399 @@
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <wininet.h>
+#include <mpv/client.h>
+#include <mpv/stream_cb.h>
+#include "../src/recorded_tlv.h"
+#include "../src/render_desktop.h"
+#include "../src/render.h"
+#include <fcntl.h>
+#include <io.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static mpv_handle *(*create_mpv)(void);
+static int (*initialize_mpv)(mpv_handle *);
+static int (*option_mpv)(mpv_handle *, const char *, const char *);
+static int (*command_mpv)(mpv_handle *, const char **);
+static mpv_event *(*event_mpv)(mpv_handle *, double);
+static void (*destroy_mpv)(mpv_handle *);
+static int (*stream_add)(mpv_handle *, const char *, void *, mpv_stream_cb_open_ro_fn);
+static int (*get_property)(mpv_handle *, const char *, mpv_format, void *);
+static int (*set_property)(mpv_handle *, const char *, const char *);
+static mpv_handle *player;
+static CRITICAL_SECTION lock;
+static CRITICAL_SECTION recording_lock;
+static struct recorded_tlv *recording;
+static double recording_base;
+static int seeking;
+static unsigned long sequence;
+static volatile LONG stopping;
+static volatile LONG render_stopping;
+static HANDLE render_thread;
+static HANDLE render_ready;
+static int render_ready_result;
+static HINTERNET pending_net, pending_source;
+static unsigned char pending_prefix[65536];
+static DWORD pending_length;
+
+struct url_input { HINTERNET net, source; unsigned char prefix[65536]; DWORD length, offset; };
+static struct url_input *take_url(void)
+{
+    struct url_input *u = calloc(1, sizeof(*u));
+    u->net = pending_net; u->source = pending_source;
+    u->length = pending_length; memcpy(u->prefix, pending_prefix, pending_length);
+    pending_net = pending_source = NULL; pending_length = 0;
+    return u;
+}
+static int64_t url_read(void *arg, char *buf, uint64_t size)
+{
+    struct url_input *u = arg; DWORD n;
+    if (u->offset < u->length) {
+        n = u->length - u->offset; if (n > size) n = (DWORD)size;
+        memcpy(buf, u->prefix + u->offset, n); u->offset += n; return n;
+    }
+    if (!InternetReadFile(u->source, buf, size > 65536 ? 65536 : (DWORD)size, &n)) return -1;
+    return n;
+}
+static void url_close(void *arg)
+{
+    struct url_input *u = arg; if (u->source) InternetCloseHandle(u->source); InternetCloseHandle(u->net); free(u);
+}
+static void url_cancel(void *arg) { struct url_input *u = arg; InternetCloseHandle(u->source); u->source = NULL; }
+static int url_open_stream(void *unused, char *uri, mpv_stream_cb_info *info)
+{
+    (void)unused; (void)uri;
+    info->cookie = take_url(); info->read_fn = url_read; info->close_fn = url_close; info->cancel_fn = url_cancel;
+    return 0;
+}
+
+static int detect_tlv(const char *name, int url, unsigned long seq)
+{
+    wchar_t path[8192]; unsigned char data[65536]; DWORD n = 0;
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, path, 8192)) return -1;
+    if (url) {
+        HINTERNET net = InternetOpenW(L"augma-player", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
+        if (!net) { printf("STREAM_ERROR %lu ERR_NETWORK Windows error %lu\n", seq, (unsigned long)GetLastError()); fflush(stdout); return -2; }
+        HINTERNET source = InternetOpenUrlW(net, path, NULL, 0, INTERNET_FLAG_NO_CACHE_WRITE, 0);
+        if (!source) { DWORD error = GetLastError(); InternetCloseHandle(net); printf("STREAM_ERROR %lu ERR_NETWORK Windows error %lu\n", seq, (unsigned long)error); fflush(stdout); return -2; }
+        DWORD status = 0, status_size = sizeof(status);
+        if (HttpQueryInfoW(source, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &status, &status_size, NULL) && status >= 400) {
+            InternetCloseHandle(source); InternetCloseHandle(net);
+            printf("STREAM_ERROR %lu ERR_HTTP HTTP %lu\n", seq, (unsigned long)status); fflush(stdout); return -2;
+        }
+        BOOL ok = TRUE; DWORD got;
+        while (n < 4096 && (ok = InternetReadFile(source, data + n, sizeof(data) - n, &got)) && got) n += got;
+        if (!ok) { DWORD error = GetLastError(); InternetCloseHandle(source); InternetCloseHandle(net); printf("STREAM_ERROR %lu ERR_NETWORK Windows error %lu\n", seq, (unsigned long)error); fflush(stdout); return -2; }
+        pending_net = net; pending_source = source; pending_length = n;
+        memcpy(pending_prefix, data, n);
+    } else {
+        int fd = _wopen(path, _O_RDONLY | _O_BINARY);
+        if (fd < 0) return -1;
+        int r = _read(fd, data, sizeof(data)); _close(fd);
+        if (r < 0) return -1;
+        n = (DWORD)r;
+    }
+    for (DWORD i = 0; i + 376 < n; i++) {
+        if (data[i] == 0x47 && data[i+188] == 0x47 && data[i+376] == 0x47) return 0;
+        if (data[i] == 0x7f && (data[i+1] == 1 || data[i+1] == 2 || data[i+1] == 3 || data[i+1] == 0xfe || data[i+1] == 0xff)) {
+            DWORD next = i + 4 + ((DWORD)data[i+2] << 8) + data[i+3];
+            if (next + 1 < n && data[next] == 0x7f && (data[next+1] == 1 || data[next+1] == 2 || data[next+1] == 3 || data[next+1] == 0xfe || data[next+1] == 0xff)) return 1;
+        }
+    }
+    return -1;
+}
+
+static double timeline_duration(void *ctx) { (void)ctx; return recording ? recorded_tlv_duration(recording) : 0; }
+static double timeline_position(void *ctx) { (void)ctx; double pos = 0; get_property(player, "time-pos", MPV_FORMAT_DOUBLE, &pos); return recording_base + pos; }
+static void timeline_seek(void *ctx, double seconds)
+{
+    (void)ctx; char value[64]; snprintf(value, sizeof(value), "%.6f", seconds);
+    const char *cmd[] = {"script-message", "augma-recorded-seek", value, NULL}; command_mpv(player, cmd);
+}
+static DWORD WINAPI render_window(void *unused)
+{
+    (void)unused;
+    struct desktop_renderer *r = desktop_create(player);
+    render_ready_result = r != NULL;
+    SetEvent(render_ready);
+    if (!r) { fprintf(stderr, "desktop renderer initialization failed\n"); return 1; }
+    if (recording) {
+        struct recording_timeline timeline = {NULL, timeline_duration, timeline_position, timeline_seek};
+        desktop_set_timeline(r, &timeline);
+    }
+    int first = 0;
+    while (!InterlockedCompareExchange(&render_stopping, 0, 0)) {
+        int result = desktop_dispatch(r, 20);
+        if (result > 0 && !first) {
+            EnterCriticalSection(&lock);
+            if (sequence) { printf("FIRST_FRAME %lu\n", sequence); fflush(stdout); }
+            LeaveCriticalSection(&lock); first = 1;
+        }
+        if (result == -2) {
+            EnterCriticalSection(&lock);
+            if (sequence) { printf("CLOSED %lu\n", sequence); fflush(stdout); sequence = 0; }
+            LeaveCriticalSection(&lock);
+            const char *cmd[] = {"stop", NULL}; mpv_command_async(player, 0, cmd);
+            break;
+        }
+        if (result < 0) { fprintf(stderr, "desktop renderer failed: %d\n", result); break; }
+    }
+    desktop_destroy(r);
+    return 0;
+}
+
+static int64_t recording_read(void *cookie, char *buf, uint64_t size)
+{
+    EnterCriticalSection(&recording_lock);
+    int64_t n = recorded_tlv_read(cookie, buf, (size_t)size);
+    LeaveCriticalSection(&recording_lock);
+    return n;
+}
+static void recording_close_stream(void *cookie) { (void)cookie; }
+static void recording_cancel(void *cookie) { recorded_tlv_interrupt(cookie); }
+static int recording_open_stream(void *unused, char *uri, mpv_stream_cb_info *info)
+{
+    (void)unused; (void)uri;
+    info->cookie = recording; info->read_fn = recording_read;
+    info->close_fn = recording_close_stream; info->cancel_fn = recording_cancel;
+    return recording ? 0 : MPV_ERROR_LOADING_FAILED;
+}
+
+struct converter { HANDLE process, output, input, feeder; struct url_input *url; };
+
+static DWORD WINAPI feed_url(void *arg)
+{
+    struct converter *c = arg;
+    char bytes[32768]; DWORD n, written;
+    int64_t count;
+    while ((count = url_read(c->url, bytes, sizeof(bytes))) > 0) {
+        n = (DWORD)count;
+        DWORD pos = 0;
+        while (pos < n && WriteFile(c->input, bytes + pos, n - pos, &written, NULL)) pos += written;
+        if (pos < n) break;
+    }
+    CloseHandle(c->input); c->input = NULL;
+    return 0;
+}
+
+static int64_t converter_read(void *arg, char *buf, uint64_t size)
+{
+    struct converter *c = arg; DWORD n;
+    return ReadFile(c->output, buf, size > 65536 ? 65536 : (DWORD)size, &n, NULL) ? n : 0;
+}
+
+static void converter_cancel(void *arg)
+{
+    struct converter *c = arg;
+    TerminateProcess(c->process, 0);
+    CancelIoEx(c->output, NULL);
+}
+
+static void converter_close(void *arg)
+{
+    struct converter *c = arg;
+    CloseHandle(c->output);
+    TerminateProcess(c->process, 0);
+    if (c->url) url_cancel(c->url);
+    if (c->feeder) { WaitForSingleObject(c->feeder, INFINITE); CloseHandle(c->feeder); }
+    if (c->url) url_close(c->url);
+    CloseHandle(c->process);
+    free(c);
+}
+
+static int converter_open(void *unused, char *uri, mpv_stream_cb_info *info)
+{
+    (void)unused;
+    const char *source_utf8 = strstr(uri, "://");
+    if (!source_utf8) return MPV_ERROR_LOADING_FAILED;
+    source_utf8 += 3;
+    int tlv_url = !strncmp(source_utf8, "url/", 4);
+    source_utf8 += tlv_url ? 4 : 5;
+    wchar_t source[8192];
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, source_utf8, -1, source, 8192)) return MPV_ERROR_LOADING_FAILED;
+    struct converter *c = calloc(1, sizeof(*c));
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    HANDLE output_write, input_read = NULL;
+    if (!CreatePipe(&c->output, &output_write, &sa, 0)) { free(c); return MPV_ERROR_LOADING_FAILED; }
+    SetHandleInformation(c->output, HANDLE_FLAG_INHERIT, 0);
+    if (tlv_url) {
+        c->url = take_url();
+        if (!c->url->source || !CreatePipe(&input_read, &c->input, &sa, 0)) { CloseHandle(output_write); converter_close(c); return MPV_ERROR_LOADING_FAILED; }
+        SetHandleInformation(c->input, HANDLE_FLAG_INHERIT, 0);
+    }
+    wchar_t command[16384];
+    if (tlv_url) swprintf(command, 16384, L"tlvdemux.exe pipe -");
+    else swprintf(command, 16384, L"tlvdemux.exe pipe \"%ls\"", source);
+    STARTUPINFOW si = { .cb = sizeof(si), .dwFlags = STARTF_USESTDHANDLES,
+        .hStdInput = tlv_url ? input_read : GetStdHandle(STD_INPUT_HANDLE),
+        .hStdOutput = output_write, .hStdError = GetStdHandle(STD_ERROR_HANDLE) };
+    PROCESS_INFORMATION pi;
+    BOOL ok = CreateProcessW(NULL, command, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    CloseHandle(output_write); if (input_read) CloseHandle(input_read);
+    if (!ok) { converter_close(c); return MPV_ERROR_LOADING_FAILED; }
+    CloseHandle(pi.hThread); c->process = pi.hProcess;
+    if (tlv_url) c->feeder = CreateThread(NULL, 0, feed_url, c, 0, NULL);
+    info->cookie = c; info->read_fn = converter_read; info->close_fn = converter_close;
+    info->cancel_fn = converter_cancel;
+    return 0;
+}
+
+static DWORD WINAPI events(void *unused)
+{
+    (void)unused;
+    while (!InterlockedCompareExchange(&stopping, 0, 0)) {
+        mpv_event *event = event_mpv(player, 0.1);
+        EnterCriticalSection(&lock);
+        if (event->event_id == MPV_EVENT_FILE_LOADED && sequence) {
+            printf("OPEN %lu\n", sequence);
+            fflush(stdout);
+        }
+        if (event->event_id == MPV_EVENT_END_FILE) {
+            mpv_event_end_file *end = event->data;
+            if (seeking && end->reason == MPV_END_FILE_REASON_STOP) {
+                seeking = 0;
+                LeaveCriticalSection(&lock);
+                continue;
+            }
+            if (sequence && end->reason == MPV_END_FILE_REASON_ERROR) {
+                fprintf(stderr, "mpv end-file error %d\n", end->error);
+                printf("ERROR %lu\n", sequence);
+            }
+            if (sequence) printf("CLOSED %lu\n", sequence);
+            InterlockedExchange(&render_stopping, 1);
+            sequence = 0;
+            fflush(stdout);
+        }
+        if (event->event_id == MPV_EVENT_CLIENT_MESSAGE && recording) {
+            mpv_event_client_message *message = event->data;
+            if (message->num_args == 2 && !strcmp(message->args[0], "augma-recorded-seek")) {
+                double target = strtod(message->args[1], NULL);
+                const char *stop[] = {"stop", NULL};
+                seeking = 1; command_mpv(player, stop);
+                EnterCriticalSection(&recording_lock);
+                int result = recorded_tlv_seek(recording, target);
+                recording_base = recorded_tlv_position_base(recording);
+                LeaveCriticalSection(&recording_lock);
+                if (!result) { const char *load[] = {"loadfile", "augmarecord://file", "replace", NULL}; command_mpv(player, load); }
+            }
+        }
+        if (recording && recorded_tlv_seek_ready(recording) == 1) {
+            double pos = 0; char value[64];
+            snprintf(value, sizeof(value), "%.6f", recorded_tlv_duration(recording));
+            set_property(player, "user-data/augma-recording/duration", value);
+            get_property(player, "time-pos", MPV_FORMAT_DOUBLE, &pos);
+            snprintf(value, sizeof(value), "%.6f", recording_base + pos);
+            set_property(player, "user-data/augma-recording/position", value);
+        }
+        if (event->event_id == MPV_EVENT_SHUTDOWN && sequence) {
+            printf("CLOSED %lu\n", sequence);
+            sequence = 0;
+            fflush(stdout);
+        }
+        LeaveCriticalSection(&lock);
+    }
+    return 0;
+}
+
+int main(void)
+{
+    HMODULE dll = LoadLibraryW(L"libmpv-2.dll");
+    if (!dll) { fprintf(stderr, "libmpv-2.dll is required\n"); return 1; }
+#define LOAD(name, symbol) do { *(FARPROC *)&name = GetProcAddress(dll, symbol); if (!name) return 1; } while (0)
+    LOAD(create_mpv, "mpv_create");
+    LOAD(initialize_mpv, "mpv_initialize");
+    LOAD(option_mpv, "mpv_set_option_string");
+    LOAD(command_mpv, "mpv_command");
+    LOAD(event_mpv, "mpv_wait_event");
+    LOAD(destroy_mpv, "mpv_terminate_destroy");
+    LOAD(stream_add, "mpv_stream_cb_add_ro");
+    LOAD(get_property, "mpv_get_property");
+    LOAD(set_property, "mpv_set_property_string");
+    player = create_mpv();
+    if (!player) return 1;
+    option_mpv(player, "terminal", "no");
+    option_mpv(player, "force-window", "no");
+    option_mpv(player, "osc", "no");
+    option_mpv(player, "load-scripts", "yes");
+    option_mpv(player, "input-default-bindings", "yes");
+    option_mpv(player, "input-vo-keyboard", "yes");
+    option_mpv(player, "window-dragging", "yes");
+    option_mpv(player, "autofit-larger", "90%x90%");
+    option_mpv(player, "keepaspect-window", "yes");
+    option_mpv(player, "hwdec", "auto-safe");
+    option_mpv(player, "vo", "libmpv");
+    if (initialize_mpv(player) < 0) return 1;
+    if (stream_add(player, "augmatlv", NULL, converter_open) < 0) return 1;
+    if (stream_add(player, "augmaurl", NULL, url_open_stream) < 0) return 1;
+    if (stream_add(player, "augmarecord", NULL, recording_open_stream) < 0) return 1;
+    InitializeCriticalSection(&lock);
+    InitializeCriticalSection(&recording_lock);
+    render_ready = CreateEventW(NULL, FALSE, FALSE, NULL);
+    HANDLE thread = CreateThread(NULL, 0, events, NULL, 0, NULL);
+    if (!thread) return 1;
+    char line[8192];
+    while (fgets(line, sizeof(line), stdin)) {
+        line[strcspn(line, "\r\n")] = 0;
+        unsigned long seq;
+        int offset = 0;
+        char format[8];
+        int is_url = !strncmp(line, "PLAYURL ", 8);
+        int is_file = !strncmp(line, "PLAYFILE ", 9);
+        if ((is_url || is_file) && sscanf(line + (is_url ? 8 : 9), "%lu %7s %n", &seq, format, &offset) == 2 && offset) {
+            offset += is_url ? 8 : 9;
+            if (!strcmp(format, "auto")) {
+                int detected = detect_tlv(line + offset, is_url, seq);
+                if (detected < 0) { if (detected == -1) { printf("ERROR %lu\n", seq); fflush(stdout); } continue; }
+                strcpy(format, detected ? "tlv" : "ts");
+            } else if (is_url) {
+                int detected = detect_tlv(line + offset, 1, seq);
+                if (detected < 0) { if (detected == -1) { printf("ERROR %lu\n", seq); fflush(stdout); } continue; }
+            }
+            if (render_thread) { InterlockedExchange(&render_stopping, 1); WaitForSingleObject(render_thread, INFINITE); CloseHandle(render_thread); render_thread = NULL; }
+            EnterCriticalSection(&lock);
+            sequence = seq;
+            printf("READY %lu\n", seq); fflush(stdout);
+            const char *filter[] = {"set", "vf", !strcmp(format, "ts") ? "lavfi=[yadif=mode=1:parity=-1:deint=1]" : "", NULL};
+            command_mpv(player, filter);
+            char uri[8250];
+            snprintf(uri, sizeof(uri), "augmatlv://%s/%s", is_url ? "url" : "file", line + offset);
+            if (is_file && !strcmp(format, "tlv")) {
+                wchar_t path[8192];
+                MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, line + offset, -1, path, 8192);
+                int file = _wopen(path, _O_RDONLY | _O_BINARY);
+                recording = recorded_tlv_open(file);
+                _close(file);
+                recording_base = 0;
+            } else recording = NULL;
+            InterlockedExchange(&render_stopping, 0);
+            render_thread = CreateThread(NULL, 0, render_window, NULL, 0, NULL);
+            WaitForSingleObject(render_ready, INFINITE);
+            if (!render_ready_result) {
+                printf("ERROR %lu\n", seq); fflush(stdout);
+                LeaveCriticalSection(&lock); continue;
+            }
+            const char *args[] = {"loadfile", recording ? "augmarecord://file" : !strcmp(format, "tlv") ? uri : is_url && pending_source ? "augmaurl://stream" : line + offset, "replace", NULL};
+            if (command_mpv(player, args) < 0) { printf("ERROR %lu\n", seq); fflush(stdout); }
+            LeaveCriticalSection(&lock);
+        } else if (sscanf(line, "STOP %lu", &seq) == 1) {
+            EnterCriticalSection(&lock);
+            sequence = 0;
+            const char *args[] = {"stop", NULL}; command_mpv(player, args);
+            printf("READY %lu\n", seq); fflush(stdout);
+            LeaveCriticalSection(&lock);
+        } else if (!strcmp(line, "AUDIO_NEXT")) {
+            const char *args[] = {"cycle", "audio", NULL}; command_mpv(player, args);
+        }
+    }
+    InterlockedExchange(&stopping, 1);
+    InterlockedExchange(&render_stopping, 1);
+    if (render_thread) { WaitForSingleObject(render_thread, INFINITE); CloseHandle(render_thread); }
+    CloseHandle(render_ready);
+    WaitForSingleObject(thread, INFINITE);
+    CloseHandle(thread);
+    destroy_mpv(player);
+    DeleteCriticalSection(&lock);
+    FreeLibrary(dll);
+    return 0;
+}

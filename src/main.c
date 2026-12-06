@@ -10,6 +10,10 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <spawn.h>
+#include <crt_externs.h>
+#endif
 
 static volatile sig_atomic_t stopping;
 static void stop_signal(int sig) { (void)sig; stopping = 1; }
@@ -27,6 +31,16 @@ static void retire(pid_t *child, int *control)
 
 int main(int argc, char **argv)
 {
+#ifdef __APPLE__
+    if (argc == 6 && !strcmp(argv[1], "--session")) {
+        int control = atoi(argv[4]);
+        char request[8192];
+        ssize_t n = recv(control, request, sizeof(request)-1, 0);
+        if (n <= 0) return 1;
+        request[n] = 0;
+        return run_session(request, atoi(argv[2]), atoi(argv[3]), control, atoi(argv[5]));
+    }
+#endif
     if (argc != 2 || strcmp(argv[1], "--resident")) {
         fprintf(stderr, "usage: %s --resident\n", argv[0]);
         return 1;
@@ -76,10 +90,22 @@ int main(int argc, char **argv)
         int is_play = !strncmp(command, "PLAY ", 5);
         if (is_url || is_play) {
             if (sscanf(command + (is_url ? 8 : 5), "%lu %7s", &seq, format) == 2 &&
-                !strcmp(format, "ts") && count >= 1) {
+                (!strcmp(format, "ts") || !strcmp(format, "tlv") || !strcmp(format, "auto")) && count >= 1) {
                 retire(&child, &worker_control);
                 int pair[2];
                 if (socketpair(AF_UNIX, SOCK_DGRAM, 0, pair) < 0) return 1;
+#ifdef __APPLE__
+                char numbers[4][16];
+                int args[] = {is_url ? -1 : fds[0], is_url ? fds[0] : fds[1], pair[1], fd};
+                for (int i=0; i<4; ++i) snprintf(numbers[i], sizeof(numbers[i]), "%d", args[i]);
+                char *worker[] = {argv[0], "--session", numbers[0], numbers[1], numbers[2], numbers[3], NULL};
+                posix_spawn_file_actions_t actions;
+                posix_spawn_file_actions_init(&actions);
+                posix_spawn_file_actions_addclose(&actions, pair[0]);
+                int rc = posix_spawnp(&child, argv[0], &actions, NULL, worker, *_NSGetEnviron());
+                posix_spawn_file_actions_destroy(&actions);
+                if (rc) child = -1;
+#else
                 child = fork();
                 if (child == 0) {
                     close(pair[0]);
@@ -91,6 +117,7 @@ int main(int argc, char **argv)
                                              is_url ? fds[0] : fds[1], pair[1], fd);
                     _exit(result ? 1 : 0);
                 }
+#endif
                 close(pair[1]);
                 if (child < 0) { close(pair[0]); return 1; }
                 worker_control = pair[0];
@@ -98,7 +125,11 @@ int main(int argc, char **argv)
                 char reply[64];
                 int len = snprintf(reply, sizeof(reply), "READY %lu", seq);
                 send(fd, reply, len, 0);
+#ifdef __APPLE__
+                send(pair[0], command, n, 0);
+#else
                 send(pair[0], "S", 1, 0);
+#endif
             }
         } else if (sscanf(command, "STOP %lu", &seq) == 1) {
             retire(&child, &worker_control);

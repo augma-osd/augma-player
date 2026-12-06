@@ -1,5 +1,5 @@
 #include "common/databroadcast.h"
-#include "sideband.h"
+#include "common/sideband.h"
 #include "common/video_rect.h"
 #include <glib.h>
 #include <json-c/json.h>
@@ -13,17 +13,20 @@
 
 struct data_broadcast {
 	GMutex mutex;
+	GHashTable *files;
 	GString *input, *output;
 	GByteArray *ts;
 	struct json_object *config;
+	char *entry;
 	const char *socket_path;
 	int fd;
 	int control_fd;
-	bool started, reset_rect;
+	bool tlv, started, reset_rect;
 	unsigned long session_seq;
 	gint64 last_flush;
 };
 
+static void release_json(gpointer p) { json_object_put(p); }
 static void send_json(struct data_broadcast *d, struct json_object *o)
 {
 	g_string_append(d->output, json_object_to_json_string_ext(o, JSON_C_TO_STRING_PLAIN));
@@ -51,6 +54,15 @@ static void stop(struct data_broadcast *d)
 }
 static void start_application(struct data_broadcast *d)
 {
+	if (d->tlv) {
+		bool startup = false;
+		char **parts = g_strsplit(d->entry, "/", -1);
+		for (size_t i = 0; parts[i]; i++)
+			if (!g_ascii_strcasecmp(parts[i], "startup")) startup = true;
+		g_strfreev(parts);
+		json_object_object_add(d->config, "entryPath", json_object_new_string(d->entry));
+		json_object_object_add(d->config, "autoEnterData", json_object_new_boolean(startup));
+	}
 	struct json_object *o = json_object_new_object();
 	json_object_object_add(o, "type", json_object_new_string("start"));
 	json_object_object_add(o, "config", json_object_get(d->config));
@@ -79,6 +91,7 @@ struct data_broadcast *data_broadcast_new(unsigned long session_seq, const char 
 	d->session_seq = session_seq;
 	d->control_fd = control_fd;
 	d->socket_path = socket_path;
+	d->files = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, release_json);
 	d->input = g_string_new(NULL);
 	d->output = g_string_new(NULL);
 	d->ts = g_byte_array_new();
@@ -88,9 +101,11 @@ void data_broadcast_free(struct data_broadcast *d)
 {
 	if (!d) return;
 	stop(d);
+	g_hash_table_unref(d->files);
 	g_string_free(d->input, TRUE);
 	g_string_free(d->output, TRUE);
 	g_byte_array_unref(d->ts);
+	g_free(d->entry);
 	g_mutex_clear(&d->mutex);
 	g_free(d);
 }
@@ -98,19 +113,62 @@ void data_broadcast_event(struct data_broadcast *d, uint32_t type, const void *d
 {
 	if (!d) return;
 	g_mutex_lock(&d->mutex);
-	if (type == SIDEBAND_TS && d->fd >= 0) {
+	if (type == SIDEBAND_RESET || type == SIDEBAND_FILES_RESET) {
+		g_hash_table_remove_all(d->files);
+		g_clear_pointer(&d->entry, g_free);
+		d->started = false;
+		if (d->fd >= 0) {
+			struct json_object *o = json_object_new_object();
+			json_object_object_add(o, "type", json_object_new_string("reset"));
+			send_json(d, o); json_object_put(o);
+			if (!d->tlv) start_application(d);
+		}
+	} else if (type == SIDEBAND_TS && d->fd >= 0) {
 		g_byte_array_append(d->ts, data, size);
 		if (d->ts->len >= 188 * 64) flush_ts(d);
+	} else if (type == SIDEBAND_FILE || type == SIDEBAND_FILE_REMOVED ||
+	           type == SIDEBAND_APP_ENTRY || type == SIDEBAND_DIR_READY || type == SIDEBAND_DIR_REMOVE) {
+		struct sideband_file f;
+		if (size < sizeof(f)) goto done;
+		memcpy(&f, data, sizeof(f));
+		if ((uint64_t)sizeof(f) + f.path_size + f.mime_size + f.data_size != size) goto done;
+		const char *p = (const char *)data + sizeof(f);
+		char *path = g_strndup(p, f.path_size);
+		if (type == SIDEBAND_APP_ENTRY) {
+			g_free(d->entry); d->entry = path;
+			if (d->fd >= 0 && d->tlv && !d->started) start_application(d);
+			goto done;
+		}
+		struct json_object *o = json_object_new_object();
+		json_object_object_add(o, "type", json_object_new_string(type == SIDEBAND_FILE ? "file" :
+			type == SIDEBAND_DIR_READY ? "directory" : type == SIDEBAND_DIR_REMOVE ? "directory-remove" : "remove"));
+		json_object_object_add(o, "path", json_object_new_string(path));
+		if (type == SIDEBAND_FILE) {
+			char *mime = g_strndup(p + f.path_size, f.mime_size);
+			char *b64 = g_base64_encode((const guchar *)p + f.path_size + f.mime_size, f.data_size);
+			json_object_object_add(o, "mime", json_object_new_string(mime));
+			json_object_object_add(o, "base64", json_object_new_string(b64));
+			g_hash_table_replace(d->files, g_strdup(path), json_object_get(o));
+			g_free(mime); g_free(b64);
+		} else if (type == SIDEBAND_DIR_READY) {
+			g_hash_table_replace(d->files, g_strconcat(path, "/", NULL), json_object_get(o));
+		} else if (type == SIDEBAND_DIR_REMOVE) {
+			char *dir = g_strconcat(path, "/", NULL);
+			g_hash_table_remove(d->files, dir); g_free(dir);
+		} else g_hash_table_remove(d->files, path);
+		if (d->fd >= 0) send_json(d, o);
+		json_object_put(o); g_free(path);
 	}
-
+done:
 	g_mutex_unlock(&d->mutex);
 }
 void data_broadcast_command(struct data_broadcast *d, const char *command)
 {
 	if (!d) return;
 	g_mutex_lock(&d->mutex);
-	if (!strncmp(command, "OPEN b24 ", 9)) {
+	if (!strncmp(command, "OPEN ", 5)) {
 		stop(d);
+		d->tlv = !strncmp(command + 5, "b60 ", 4);
 		d->config = json_tokener_parse(command + 9);
 		d->fd = socket(AF_UNIX, SOCK_STREAM, 0);
 		struct sockaddr_un addr = {.sun_family = AF_UNIX};
@@ -118,9 +176,12 @@ void data_broadcast_command(struct data_broadcast *d, const char *command)
 		if (d->fd < 0 || connect(d->fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
 			stop(d); goto done;
 		}
-		send(d->fd, "b24\n", 4, MSG_NOSIGNAL);
+		send(d->fd, d->tlv ? "b60\n" : "b24\n", 4, MSG_NOSIGNAL);
 		fcntl(d->fd, F_SETFL, fcntl(d->fd, F_GETFL) | O_NONBLOCK);
-		start_application(d);
+		GHashTableIter iter; gpointer value;
+		g_hash_table_iter_init(&iter, d->files);
+		while (g_hash_table_iter_next(&iter, NULL, &value)) send_json(d, value);
+		if (!d->tlv || d->entry) start_application(d);
 	} else if (!strcmp(command, "CLOSE")) {
 		stop(d);
 	} else if (!strncmp(command, "KEY ", 4) && d->fd >= 0 && d->started) {
