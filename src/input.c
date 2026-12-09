@@ -142,7 +142,18 @@ struct http_input *input_open_url(const char *url, const char *expect_mime,
 
 ssize_t input_read(struct http_input *h, void *buf, size_t size)
 {
-	if (h->fd >= 0) return read(h->fd, buf, size);
+	if (h->fd >= 0) {
+		ssize_t n = read(h->fd, buf, size);
+		if (n > 0) {
+			h->total += (size_t)n;
+			if (!h->notified && h->total >= 188 * 1024) {
+				uint64_t bytes_in = (uint64_t)h->total;
+				(void)augma_reply_send(h->control_fd, AUGMA_PCTL_BYTES, h->seq, &bytes_in, sizeof(bytes_in));
+				h->notified = 1;
+			}
+		}
+		return n;
+	}
 	h->dest = buf;
 	h->capacity = size;
 	h->written = 0;

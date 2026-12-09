@@ -388,6 +388,13 @@ int		ts_sideband_audio(struct ts_sideband *s, int index, int *pid, int *dual){
     } pthread_mutex_unlock(&s->mutex);
     return count;
 }
+int ts_sideband_pmt_pid(struct ts_sideband *s)
+{
+    pthread_mutex_lock(&s->mutex);
+    int pid = (int)s->pmt;
+    pthread_mutex_unlock(&s->mutex);
+    return pid;
+}
 int		ts_sideband_video_pts(struct ts_sideband *s, int64_t * pts_us){
     pthread_mutex_lock(&s->mutex);
     int		    valid = s->have_pts;

@@ -16,6 +16,9 @@ point without writing a converted copy. On Unix the same
 raw input feeds libaribtlv for broadcast events. TS playback uses YADIF
 send-field, automatic parity, interlaced frames only (the KonomiTV 60p
 profile); source dimensions are retained. This TS filter is not applied to TLV.
+For TS with a requested service ID, the libmpv input advertises that
+service in the PAT while the broadcast sideband continues to receive the
+original transport packets.
 For TLV audio, `AUDIO_NEXT` cycles tracks and, for dual-mono components,
 stereo, main and secondary channels. Live playback requires a `tlvdemux` pipe
 with audio-control support.
@@ -61,4 +64,5 @@ swap. This is a compositor submission, not a physical-display timestamp.
 Live catch-up seeks forward within libmpv's available demux cache when
 playback trails the cache end by two seconds. A catch-up resets broadcast
 sideband state and rediscovers captions and data. It does not reproduce the
-XCode6 decoder's access-unit replay filter or its per-queue arrival timer.
+XCode6 decoder's per-queue arrival timer. Live TLV access units are deduplicated
+before remuxing; recorded playback preserves the source timeline.

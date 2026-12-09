@@ -54,6 +54,9 @@ struct session {
     int converted_fd;
     int converter_input;
     int converter_control;
+    unsigned ts_service;
+    unsigned char ts_raw[32712], ts_packet[188];
+    size_t ts_raw_pos, ts_raw_size, ts_packet_pos, ts_packet_fill;
     int file_fd;
     int64_t file_size;
     unsigned char *prefix;
@@ -144,9 +147,85 @@ static void recorded_raw(void *opaque, const uint8_t *data, size_t size)
     tlv_sideband_feed((struct tlv_sideband *)opaque, data, size);
 }
 
+static void ts_select_pat(unsigned char *packet, unsigned service, unsigned pmt)
+{
+    if (packet[0] != 0x47 || (packet[1] & 0x1f) || packet[2]) return;
+    if (!(packet[1] & 0x40) || !(packet[3] & 0x10) || !pmt) {
+        packet[1] = 0x1f; packet[2] = 0xff;
+        return;
+    }
+    size_t off = 4;
+    if (packet[3] & 0x20) off += 1 + packet[4];
+    if (off >= 188) { packet[1] = 0x1f; packet[2] = 0xff; return; }
+    size_t original = off + 1 + packet[off];
+    if (original + 8 > 188 || packet[original] != 0 || off + 17 > 188) {
+        packet[1] = 0x1f; packet[2] = 0xff;
+        return;
+    }
+    unsigned char header[8];
+    memcpy(header, packet + original, sizeof(header));
+    packet[off] = 0;
+    size_t pos = off + 1;
+    unsigned char *p = packet + pos;
+    memcpy(p, header, sizeof(header));
+    p[1] = (p[1] & 0xf0) | 0;
+    p[2] = 13;
+    p[6] = p[7] = 0;
+    p[8] = (unsigned char)(service >> 8);
+    p[9] = (unsigned char)service;
+    p[10] = 0xe0 | (pmt >> 8);
+    p[11] = (unsigned char)pmt;
+    uint32_t crc = 0xffffffffu;
+    for (size_t i = 0; i < 12; i++) {
+        crc ^= (uint32_t)p[i] << 24;
+        for (int bit = 0; bit < 8; bit++) crc = crc & 0x80000000u ? (crc << 1) ^ 0x04c11db7u : crc << 1;
+    }
+    p[12] = crc >> 24; p[13] = crc >> 16; p[14] = crc >> 8; p[15] = crc;
+    memset(p + 16, 0xff, 188 - pos - 16);
+}
+
+static int64_t selected_ts_read(struct session *s, char *buf, size_t size)
+{
+    size_t out = 0;
+    while (out < size) {
+        if (s->ts_packet_pos < s->ts_packet_fill) {
+            size_t n = s->ts_packet_fill - s->ts_packet_pos;
+            if (n > size - out) n = size - out;
+            memcpy(buf + out, s->ts_packet + s->ts_packet_pos, n);
+            s->ts_packet_pos += n; out += n;
+            continue;
+        }
+        if (s->ts_packet_fill == 188) s->ts_packet_pos = s->ts_packet_fill = 0;
+        if (s->ts_raw_pos == s->ts_raw_size) {
+            if (out) break;
+            ssize_t n = session_input_read(s, s->ts_raw, sizeof(s->ts_raw));
+            if (n <= 0) return n;
+            s->ts_raw_pos = 0; s->ts_raw_size = (size_t)n;
+        }
+        while (s->ts_raw_pos < s->ts_raw_size && s->ts_packet_fill < 188) {
+            unsigned char b = s->ts_raw[s->ts_raw_pos++];
+            if (!s->ts_packet_fill && b != 0x47) {
+                buf[out++] = (char)b;
+                if (out == size) return (int64_t)out;
+                continue;
+            }
+            s->ts_packet[s->ts_packet_fill++] = b;
+        }
+        if (s->ts_packet_fill < 188) {
+            if (out) break;
+            continue;
+        }
+        ts_sideband_feed(s->sideband, s->ts_packet, 188);
+        ts_select_pat(s->ts_packet, s->ts_service, (unsigned)ts_sideband_pmt_pid(s->sideband));
+        s->ts_packet_pos = 0;
+    }
+    return (int64_t)out;
+}
+
 static int64_t stream_read(void *cookie, char *buf, uint64_t size)
 {
     struct session *s = cookie;
+    if (s->ts_service) return selected_ts_read(s, buf, (size_t)size);
     ssize_t n = s->recorded ? recorded_tlv_read(s->recorded, buf, (size_t)size)
               : s->tlv ? read(s->converted_fd, buf, (size_t)size)
               : session_input_read(s, buf, (size_t)size);
@@ -165,7 +244,13 @@ static void stream_cancel(void *cookie)
 static int64_t stream_seek(void *cookie, int64_t offset)
 {
     struct session *s = cookie;
-    return lseek(s->file_fd, offset, SEEK_SET);
+    int64_t pos = lseek(s->file_fd, offset, SEEK_SET);
+    if (pos >= 0 && s->ts_service) {
+        s->ts_raw_pos = s->ts_raw_size = 0;
+        s->ts_packet_pos = s->ts_packet_fill = 0;
+        ts_sideband_catch_up(s->sideband, s->ts_service);
+    }
+    return pos;
 }
 
 static int64_t stream_size(void *cookie)
@@ -379,6 +464,7 @@ int run_session_worker(int control_fd, int reply_fd)
     }
 
     s.tlv = !strcmp(format, "tlv");
+    if (!s.tlv) s.ts_service = (unsigned)service;
     feed = augma_feed_new(0);
     if (!feed) goto cleanup;
     s.sideband = ts_sideband_create(event_fd, (unsigned)service, broadcast, feed);
@@ -413,7 +499,7 @@ int run_session_worker(int control_fd, int reply_fd)
             if (audio_ctl[1] != 3) { dup2(audio_ctl[1], 3); close(audio_ctl[1]); }
             long maxfd = sysconf(_SC_OPEN_MAX);
             for (int fd = 4; fd < maxfd; fd++) close(fd);
-            execlp("tlvdemux", "tlvdemux", "pipe", "--audio-control-fd", "3", "-", (char *)NULL);
+            execlp("tlvdemux", "tlvdemux", "pipe", "--live", "--audio-control-fd", "3", "-", (char *)NULL);
             _exit(127);
         }
         close(in[0]);
@@ -458,6 +544,8 @@ int run_session_worker(int control_fd, int reply_fd)
     int64_t last = now_us(), clock_next = 0, scrambled_since = 0;
     struct audio_selection audio_selection = {0};
     int pending_audio = -1;
+    uint16_t pending_audio_packet = 0;
+    int pending_audio_confirmed = 0;
     int reported_tlv_audio_count = -1;
     int catchup_pending = 0;
 
@@ -513,6 +601,8 @@ int run_session_worker(int control_fd, int reply_fd)
                         if (s.recorded) recorded_tlv_select_audio(s.recorded, packet);
                         else if (write(s.converter_control, &packet, sizeof(packet)) != sizeof(packet)) break;
                         pending_audio = next;
+                        pending_audio_packet = packet;
+                        pending_audio_confirmed = 0;
                     } else if (pending_audio < 0) {
                         audio_next_tlv(&audio_selection, mpv, count ? dual : -1, reply_fd, seq);
                     }
@@ -537,22 +627,32 @@ int run_session_worker(int control_fd, int reply_fd)
         }
 
         if (s.tlv && pending_audio >= 0) {
-            uint16_t packet = 0, expected = 0;
-            int switched = s.recorded ? recorded_tlv_audio_switched(s.recorded, &packet) :
-                read(s.converter_control, &packet, sizeof(packet)) == sizeof(packet);
+            uint16_t packet = 0;
+            if (!pending_audio_confirmed) {
+                int switched = s.recorded ? recorded_tlv_audio_switched(s.recorded, &packet) :
+                    read(s.converter_control, &packet, sizeof(packet)) == sizeof(packet);
+                if (switched && packet == pending_audio_packet) pending_audio_confirmed = 1;
+            }
             int dual = 0;
-            int count = tlv_sideband_audio(s.tlv_sideband, pending_audio, &expected, &dual);
-            if (switched && packet == expected) {
-                audio_selection.index = pending_audio;
+            int count = tlv_sideband_audio(s.tlv_sideband, -1, NULL, NULL);
+            int index;
+            for (index = 0; index < count; index++) {
+                tlv_sideband_audio(s.tlv_sideband, index, &packet, &dual);
+                if (packet == pending_audio_packet) break;
+            }
+            if (pending_audio_confirmed && index < count) {
+                audio_selection.index = index;
                 audio_selection.mode = 0;
                 mpv_set_property_string(mpv, "af", "");
-                AugmaPctlAudioStatus st = { pending_audio + 1, count };
+                AugmaPctlAudioStatus st = { index + 1, count };
                 (void)augma_reply_send(reply_fd, AUGMA_PCTL_AUDIO_STATUS, seq, &st, sizeof(st));
                 if (dual) audio_next_tlv(&audio_selection, mpv, dual, reply_fd, seq);
                 pending_audio = -1;
             }
         }
         if (crc < 0) goto done;
+
+
 
         (void)augma_feed_pump(feed);
 
