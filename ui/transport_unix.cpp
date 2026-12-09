@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <deque>
 
 struct Transport::Impl {
     int fd = -1;
@@ -21,6 +22,7 @@ struct Transport::Impl {
     pid_t pid = -1;
     uint32_t seq = 0;
     AugmaCtlReader reader;
+    std::deque<std::string> queue;
 
     Impl() { augma_ctl_reader_init(&reader); }
     ~Impl() { augma_ctl_reader_destroy(&reader); }
@@ -86,10 +88,12 @@ bool Transport::play(const std::string &s, const std::string &format) {
     if (p->events >= 0) close(p->events);
     p->events = ok ? events : -1;
     if (!ok && events >= 0) close(events);
+    if (ok) p->queue.clear();
     return ok;
 }
 
 bool Transport::stop() {
+    p->queue.clear();
     return augma_ctl_send(p->fd, AUGMA_PCTL_STOP, ++p->seq, nullptr, 0, nullptr, 0) == 0;
 }
 
@@ -107,7 +111,6 @@ std::string Transport::poll() {
     if (p->events >= 0) {
         while (recv(p->events, buf, sizeof(buf), MSG_DONTWAIT) > 0) {}
     }
-    std::string event;
     AugmaCtlFrame frame{};
     while (augma_ctl_reader_step(&p->reader, p->fd, &frame) == 1) {
         std::string s;
@@ -158,11 +161,17 @@ std::string Transport::poll() {
             break;
         }
         augma_ctl_frame_close_fds(&frame);
-        if (!s.empty() && visible_event(s, p->seq) &&
-            (event.rfind("STREAM_ERROR ", 0) != 0 || s.rfind("ERROR ", 0) != 0)) {
-            event = s;
+        if (!s.empty() && visible_event(s, p->seq)) {
+            if (s.rfind("ERROR ", 0) == 0 && !p->queue.empty() &&
+                p->queue.back().rfind("STREAM_ERROR ", 0) == 0) {
+                continue;
+            }
+            p->queue.push_back(std::move(s));
         }
     }
+    if (p->queue.empty()) return {};
+    std::string event = std::move(p->queue.front());
+    p->queue.pop_front();
     return event;
 }
 #endif

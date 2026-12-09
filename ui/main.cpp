@@ -480,34 +480,37 @@ struct App {
     }
     static void poll_cb(void *data) {
         App &app = *static_cast<App *>(data);
-        std::string event = app.transport.poll();
-        if (event.rfind("READY ", 0) == 0) {
-            app.set_state(UiState::Opening, "Opening stream…");
-        } else if (event.rfind("FIRST_FRAME ", 0) == 0 || event.rfind("VIDEO_RESUMED ", 0) == 0) {
-            app.playing = true;
-            app.set_state(UiState::Playing, "Playing");
-        } else if (event.rfind("VIDEO_STALLED ", 0) == 0) {
-            app.set_state(UiState::Stalled, "Playback interrupted — waiting for stream…");
-        } else if (event.rfind("STREAM_ERROR ", 0) == 0) {
-            app.playing = false;
-            app.failed = true;
-            app.set_state(UiState::Error, human_error(event));
-            app.restore();
-        } else if (event.rfind("ERROR ", 0) == 0 && !app.failed) {
-            app.playing = false;
-            app.failed = true;
-            app.set_state(UiState::Error, human_error(event));
-            app.restore();
-        } else if (event.rfind("DESKTOP_CLOSED ", 0) == 0 || event.rfind("CLOSED ", 0) == 0) {
-            app.playing = false;
-            if (!app.failed) app.set_state(UiState::Idle, "Ready");
-            app.restore();
-        } else if (event.rfind("AUDIO ", 0) == 0) {
-            app.set_state(UiState::Playing, "Audio track " + event.substr(6));
-        } else if (event.rfind("MONO ", 0) == 0) {
-            int mode = std::atoi(event.c_str() + 5);
-            std::string label = mode == 1 ? "Audio: Main" : mode == 2 ? "Audio: Secondary" : "Audio: Dual Stereo";
-            app.set_state(UiState::Playing, label);
+        for (;;) {
+            std::string event = app.transport.poll();
+            if (event.empty()) break;
+            if (event.rfind("READY ", 0) == 0) {
+                app.set_state(UiState::Opening, "Opening stream…");
+            } else if (event.rfind("FIRST_FRAME ", 0) == 0 || event.rfind("VIDEO_RESUMED ", 0) == 0) {
+                app.playing = true;
+                app.set_state(UiState::Playing, "Playing");
+            } else if (event.rfind("VIDEO_STALLED ", 0) == 0) {
+                app.set_state(UiState::Stalled, "Playback interrupted — waiting for stream…");
+            } else if (event.rfind("STREAM_ERROR ", 0) == 0) {
+                app.playing = false;
+                app.failed = true;
+                app.set_state(UiState::Error, human_error(event));
+                app.restore();
+            } else if (event.rfind("ERROR ", 0) == 0 && !app.failed) {
+                app.playing = false;
+                app.failed = true;
+                app.set_state(UiState::Error, human_error(event));
+                app.restore();
+            } else if (event.rfind("DESKTOP_CLOSED ", 0) == 0 || event.rfind("CLOSED ", 0) == 0) {
+                app.playing = false;
+                if (!app.failed) app.set_state(UiState::Idle, "Ready");
+                app.restore();
+            } else if (event.rfind("AUDIO ", 0) == 0) {
+                app.set_state(UiState::Playing, "Audio track " + event.substr(6));
+            } else if (event.rfind("MONO ", 0) == 0) {
+                int mode = std::atoi(event.c_str() + 5);
+                std::string label = mode == 1 ? "Audio: Main" : mode == 2 ? "Audio: Secondary" : "Audio: Dual Stereo";
+                app.set_state(UiState::Playing, label);
+            }
         }
         Fl::repeat_timeout(0.1, poll_cb, data);
     }

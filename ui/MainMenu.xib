@@ -34,6 +34,9 @@
                             <menuItem title="Stop Playback" keyEquivalent="." id="stop-playback">
                                 <connections><action selector="stopPlayback:" target="-2" id="stop-action"/></connections>
                             </menuItem>
+                            <menuItem title="Close" keyEquivalent="w" id="close-window">
+                                <connections><action selector="performClose:" target="-1" id="close-action"/></connections>
+                            </menuItem>
                         </items>
                     </menu>
                 </menuItem>

@@ -64,7 +64,7 @@ struct renderer *render_create(mpv_handle *mpv)
     r->player = mpv;
     NSRect frame = desktop ? [screen visibleFrame] : [screen frame];
     if (desktop) {
-        r->lightsUntil = NSProcessInfo.processInfo.systemUptime + 3;
+        r->lightsUntil = NSProcessInfo.processInfo.systemUptime + 1.4;
         frame.size.width = MIN(frame.size.width, 960);
         frame.size.height = MIN(frame.size.height, 540);
         frame.origin.x += ([screen visibleFrame].size.width - frame.size.width) / 2;
@@ -132,7 +132,7 @@ int render_dispatch(struct renderer *r, int timeout_ms)
             CGFloat height = r->view.bounds.size.height;
             NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
             if (mouse.x >= 0 && mouse.x <= 112 && mouse.y >= height - 48 && mouse.y <= height)
-                r->lightsUntil = now + 3;
+                r->lightsUntil = now + 1.4;
             for (NSWindowButton type = NSWindowCloseButton; type <= NSWindowZoomButton; ++type) {
                 NSButton *button = [r->window standardWindowButton:type];
                 button.hidden = now >= r->lightsUntil;

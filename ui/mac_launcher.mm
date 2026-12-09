@@ -931,40 +931,42 @@ typedef NS_ENUM(NSInteger, LauncherState) {
 
 - (void)tick:(id)sender {
     (void)sender;
-    std::string event = player->poll();
-    if (event.empty()) return;
+    for (;;) {
+        std::string event = player->poll();
+        if (event.empty()) break;
 
-    if (event.rfind("READY ", 0) == 0) {
-        [self setState:LauncherStateOpening message:@"Opening stream…"];
-    } else if (event.rfind("FIRST_FRAME ", 0) == 0 || event.rfind("VIDEO_RESUMED ", 0) == 0) {
-        playing = YES;
-        [self setState:LauncherStatePlaying message:@"Playing"];
-        [window orderOut:nil];
-    } else if (event.rfind("VIDEO_STALLED ", 0) == 0) {
-        [self setState:LauncherStateStalled message:@"Playback interrupted — waiting for stream…"];
-    } else if (event.rfind("DESKTOP_CLOSED ", 0) == 0 || event.rfind("CLOSED ", 0) == 0) {
-        playing = NO;
-        if (currentState != LauncherStateError) {
-            [self setState:LauncherStateIdle message:@"Ready"];
+        if (event.rfind("READY ", 0) == 0) {
+            [self setState:LauncherStateOpening message:@"Opening stream…"];
+        } else if (event.rfind("FIRST_FRAME ", 0) == 0 || event.rfind("VIDEO_RESUMED ", 0) == 0) {
+            playing = YES;
+            [self setState:LauncherStatePlaying message:@"Playing"];
+            [window orderOut:nil];
+        } else if (event.rfind("VIDEO_STALLED ", 0) == 0) {
+            [self setState:LauncherStateStalled message:@"Playback interrupted — waiting for stream…"];
+        } else if (event.rfind("DESKTOP_CLOSED ", 0) == 0 || event.rfind("CLOSED ", 0) == 0) {
+            playing = NO;
+            if (currentState != LauncherStateError) {
+                [self setState:LauncherStateIdle message:@"Ready"];
+            }
+            [window makeKeyAndOrderFront:nil];
+            [NSApp activateIgnoringOtherApps:YES];
+        } else if (event.rfind("AUDIO ", 0) == 0) {
+            std::istringstream in(event.substr(6));
+            int idx = 0, cnt = 0;
+            if (in >> idx >> cnt && cnt > 0) {
+                NSString *osd = [NSString stringWithFormat:@"Audio %d / %d", idx, cnt];
+                [self postOsdText:osd];
+            }
+        } else if (event.rfind("MONO ", 0) == 0) {
+            int mode = atoi(event.c_str() + 5);
+            NSString *label = mode == 1 ? @"Audio: Main" : mode == 2 ? @"Audio: Secondary" : @"Audio: Dual Stereo";
+            [self postOsdText:label];
+        } else if (event.rfind("ERROR ", 0) == 0 || event.rfind("STREAM_ERROR ", 0) == 0) {
+            playing = NO;
+            [self setState:LauncherStateError message:humanErrorSummary(event)];
+            [window makeKeyAndOrderFront:nil];
+            [NSApp activateIgnoringOtherApps:YES];
         }
-        [window makeKeyAndOrderFront:nil];
-        [NSApp activateIgnoringOtherApps:YES];
-    } else if (event.rfind("AUDIO ", 0) == 0) {
-        std::istringstream in(event.substr(6));
-        int idx = 0, cnt = 0;
-        if (in >> idx >> cnt && cnt > 0) {
-            NSString *osd = [NSString stringWithFormat:@"Audio %d / %d", idx, cnt];
-            [self postOsdText:osd];
-        }
-    } else if (event.rfind("MONO ", 0) == 0) {
-        int mode = atoi(event.c_str() + 5);
-        NSString *label = mode == 1 ? @"Audio: Main" : mode == 2 ? @"Audio: Secondary" : @"Audio: Dual Stereo";
-        [self postOsdText:label];
-    } else if (event.rfind("ERROR ", 0) == 0 || event.rfind("STREAM_ERROR ", 0) == 0) {
-        playing = NO;
-        [self setState:LauncherStateError message:humanErrorSummary(event)];
-        [window makeKeyAndOrderFront:nil];
-        [NSApp activateIgnoringOtherApps:YES];
     }
 }
 

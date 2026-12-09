@@ -462,7 +462,7 @@ struct desktop_renderer *desktop_create(mpv_handle *mpv)
     r->gl_use_program = (pfn_glUseProgram)SDL_GL_GetProcAddress("glUseProgram");
     r->gl_bind_vao = (pfn_glBindVertexArray)SDL_GL_GetProcAddress("glBindVertexArray");
     r->gl_bind_buffer = (pfn_glBindBuffer)SDL_GL_GetProcAddress("glBindBuffer");
-    r->show_until = SDL_GetTicks() + 3000;
+    r->show_until = SDL_GetTicks() + 1500;
     r->last_tick = SDL_GetTicks();
     r->hud_alpha = 1.0f;
 
@@ -495,7 +495,7 @@ int desktop_dispatch(struct desktop_renderer *r, int timeout_ms)
             if (event.type == SDL_MOUSEMOTION) {
                 r->mouse_x = event.motion.x;
                 r->mouse_y = event.motion.y;
-                r->show_until = SDL_GetTicks() + 3000;
+                r->show_until = SDL_GetTicks() + 1500;
                 redraw = 1;
                 if (r->dragging == 1) seek_at(r, event.motion.x, &l);
                 if (r->dragging == 2) set_volume_at(r, event.motion.x, &l);
@@ -539,14 +539,14 @@ int desktop_dispatch(struct desktop_renderer *r, int timeout_ms)
                             toggle_fullscreen(r);
                         }
                     }
-                    r->show_until = SDL_GetTicks() + 3000;
+                    r->show_until = SDL_GetTicks() + 1500;
                     redraw = 1;
                     continue;
                 }
                 if (event.type == SDL_MOUSEBUTTONDOWN && event.button.button == SDL_BUTTON_LEFT &&
                     event.button.clicks == 2) {
                     toggle_fullscreen(r);
-                    r->show_until = SDL_GetTicks() + 3000;
+                    r->show_until = SDL_GetTicks() + 1500;
                     redraw = 1;
                     continue;
                 }
@@ -561,7 +561,7 @@ int desktop_dispatch(struct desktop_renderer *r, int timeout_ms)
                 if (event.wheel.y) adjust_volume(r, event.wheel.y > 0 ? 5.0 : -5.0);
                 redraw = 1;
             } else if (event.type == SDL_KEYDOWN && !event.key.repeat) {
-                r->show_until = SDL_GetTicks() + 3000;
+                r->show_until = SDL_GetTicks() + 1500;
                 redraw = 1;
                 SDL_Keycode sym = event.key.keysym.sym;
                 if (sym == SDLK_SPACE) {
@@ -589,6 +589,12 @@ int desktop_dispatch(struct desktop_renderer *r, int timeout_ms)
                     const char *cmd[] = {"keypress", key, NULL};
                     mpv_command_async(r->player, 0, cmd);
                 }
+            } else if (event.type == SDL_WINDOWEVENT &&
+                       event.window.event == SDL_WINDOWEVENT_LEAVE) {
+                r->mouse_x = -1;
+                r->mouse_y = -1;
+                r->show_until = SDL_GetTicks() + 250;
+                redraw = 1;
             } else if (event.type == SDL_WINDOWEVENT &&
                        event.window.event == SDL_WINDOWEVENT_SIZE_CHANGED &&
                        r->video_width && r->video_height &&
@@ -628,8 +634,8 @@ int desktop_dispatch(struct desktop_renderer *r, int timeout_ms)
     int hovered_bar = pt_in(r->mouse_x, r->mouse_y, l.bar_x, l.bar_y, l.bar_w, l.bar_h);
     int want_hud = (now < r->show_until || r->dragging || hovered_bar);
     float prev_hud = r->hud_alpha;
-    if (want_hud) r->hud_alpha += dt / 0.16f;
-    else r->hud_alpha -= dt / 0.28f;
+    if (want_hud) r->hud_alpha += dt / 0.12f;
+    else r->hud_alpha -= dt / 0.16f;
     if (r->hud_alpha < 0.0f) r->hud_alpha = 0.0f;
     if (r->hud_alpha > 1.0f) r->hud_alpha = 1.0f;
     if (r->hud_alpha != prev_hud) redraw = 1;

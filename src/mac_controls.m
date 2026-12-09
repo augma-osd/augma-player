@@ -205,7 +205,7 @@ static NSButton *makeIconButton(NSString *symbol, CGFloat pointSize, NSString *t
     ]];
 
     lastActivity = [NSDate timeIntervalSinceReferenceDate];
-    timer = [[NSTimer scheduledTimerWithTimeInterval:0.2 target:self selector:@selector(update:) userInfo:nil repeats:YES] retain];
+    timer = [[NSTimer scheduledTimerWithTimeInterval:0.1 target:self selector:@selector(update:) userInfo:nil repeats:YES] retain];
 
     [[NSDistributedNotificationCenter defaultCenter] addObserver:self
                                                         selector:@selector(handleOsdNotification:)
@@ -315,7 +315,8 @@ static NSButton *makeIconButton(NSString *symbol, CGFloat pointSize, NSString *t
     controlsVisible = visible;
     if (visible) self.hidden = NO;
     [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
-        ctx.duration = visible ? 0.18 : 0.32;
+        ctx.duration = visible ? 0.12 : 0.16;
+        ctx.allowsImplicitAnimation = YES;
         self.animator.alphaValue = visible ? 1.0 : 0.0;
     } completionHandler:^{
         if (!controlsVisible) self.hidden = YES;
@@ -412,6 +413,12 @@ static NSButton *makeIconButton(NSString *symbol, CGFloat pointSize, NSString *t
     [self.window toggleFullScreen:nil];
 }
 
+- (BOOL)cursorInsideWindow {
+    if (!self.window || !self.window.contentView) return NO;
+    NSPoint winPt = self.window.mouseLocationOutsideOfEventStream;
+    return NSPointInRect(winPt, self.window.contentView.bounds);
+}
+
 - (BOOL)cursorInsideControls {
     if (!self.window) return NO;
     NSPoint winPt = self.window.mouseLocationOutsideOfEventStream;
@@ -474,17 +481,19 @@ static NSButton *makeIconButton(NSString *symbol, CGFloat pointSize, NSString *t
     }
 
     [seekSlider setEnabled:canSeek];
+    [seekSlider setAlphaValue:canSeek ? 1.0 : 0.35];
     [backButton setEnabled:canSeek];
     [forwardButton setEnabled:canSeek];
     [backButton setAlphaValue:canSeek ? 1.0 : 0.35];
     [forwardButton setAlphaValue:canSeek ? 1.0 : 0.35];
 
-    [seekSlider setMaxValue:duration > 0 ? duration : 1];
-    if (!seekSlider.tracking) [seekSlider setDoubleValue:position];
+    [seekSlider setMaxValue:canSeek ? duration : 1.0];
+    if (!seekSlider.tracking) [seekSlider setDoubleValue:canSeek ? position : 0.0];
     if (!volumeSlider.tracking) [volumeSlider setDoubleValue:muted ? 0 : volume];
 
-    if ([NSDate timeIntervalSinceReferenceDate] - lastActivity > 3.0 &&
-        !seekSlider.tracking && !volumeSlider.tracking && ![self cursorInsideControls]) {
+    NSTimeInterval idle = [NSDate timeIntervalSinceReferenceDate] - lastActivity;
+    NSTimeInterval timeout = [self cursorInsideWindow] ? 1.4 : 0.3;
+    if (idle > timeout && !seekSlider.tracking && !volumeSlider.tracking && ![self cursorInsideControls]) {
         [self setControlsVisible:NO];
     }
 }
