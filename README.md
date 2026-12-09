@@ -16,6 +16,12 @@ point without writing a converted copy. On Unix the same
 raw input feeds libaribtlv for broadcast events. TS playback uses YADIF
 send-field, automatic parity, interlaced frames only (the KonomiTV 60p
 profile); source dimensions are retained. This TS filter is not applied to TLV.
+Desktop playback allows libmpv to select embedded TS subtitles; in resident
+mode Augma renders broadcast subtitles from the sideband instead.
+Live TLV input is forwarded to the video converter and parsed for broadcast
+sideband on a separate thread. A bounded buffer preserves input order; if the
+sideband consumer falls behind, stale sideband data is skipped and the parser
+is reset at the next available chunk while video input continues.
 For TS with a requested service ID, the libmpv input advertises that
 service in the PAT while the broadcast sideband continues to receive the
 original transport packets.
@@ -58,6 +64,8 @@ carousels stream over `FEED_ATTACH` via `AugmaFeed` (24 MiB binary cache).
 Switching sessions retires the previous input, video and event producer.
 Video rectangle changes affect the video surface only (`AUGMA_VRECT_HIDDEN`
 clears the video framebuffer to black without altering surface geometry).
+Resident volume ramps the protocol's linear Q15 gain over 20 ms through
+libmpv's cubic volume scale; desktop controls retain their own volume.
 
 The generic backend reports a fresh libmpv frame after a successful EGL
 swap. This is a compositor submission, not a physical-display timestamp.
@@ -66,3 +74,6 @@ playback trails the cache end by two seconds. A catch-up resets broadcast
 sideband state and rediscovers captions and data. It does not reproduce the
 XCode6 decoder's per-queue arrival timer. Live TLV access units are deduplicated
 before remuxing; recorded playback preserves the source timeline.
+Cache seeking is enabled for live custom-stream inputs so catch-up can use
+buffered data even when the underlying stream cannot seek. Live demux
+readahead is three seconds so the two-second catch-up threshold is observable.

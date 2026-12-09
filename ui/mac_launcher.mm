@@ -647,6 +647,7 @@ typedef NS_ENUM(NSInteger, LauncherState) {
     window.title = @"Augma Player";
     window.titleVisibility = NSWindowTitleHidden;
     window.titlebarAppearsTransparent = YES;
+    window.releasedWhenClosed = NO;
     window.minSize = NSMakeSize(500, 360);
 
     rootView = [[AugmaDropView alloc] initWithFrame:window.contentView.bounds];
@@ -918,7 +919,10 @@ typedef NS_ENUM(NSInteger, LauncherState) {
 
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)app hasVisibleWindows:(BOOL)visible {
     (void)app;
-    if (ready && !visible) [window makeKeyAndOrderFront:nil];
+    if (ready && !visible) {
+        [window makeKeyAndOrderFront:nil];
+        [NSApp activateIgnoringOtherApps:YES];
+    }
     return YES;
 }
 

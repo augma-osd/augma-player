@@ -403,9 +403,10 @@ static DWORD WINAPI events(void *unused)
             uint16_t status[4];
             while (PeekNamedPipe(active_converter->audio_status, NULL, 0, NULL, &available, NULL) && available >= sizeof(status) &&
                    ReadFile(active_converter->audio_status, status, sizeof(status), &n, NULL) && n == sizeof(status)) {
+                if (status[1] & 16) { active_converter->pending = 0; continue; }
                 active_converter->dual = (status[1] & 1) != 0;
                 printf("AUDIO %u %u\n", status[2], status[3]);
-                if (active_converter->pending && (status[1] & 4)) {
+                if ((active_converter->pending && (status[1] & 4)) || (status[1] & 8)) {
                     active_converter->pending = 0;
                     active_converter->audio_mode = active_converter->dual && !(status[1] & 2) ? 1 : 0;
                     set_property(player, "af", active_converter->audio_mode ? "lavfi=[pan=stereo|c0=c0|c1=c0]" : "");

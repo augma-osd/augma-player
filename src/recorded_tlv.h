@@ -16,6 +16,7 @@ ssize_t recorded_tlv_read(struct recorded_tlv *, void *, size_t);
 int recorded_tlv_seek(struct recorded_tlv *, double seconds);
 double recorded_tlv_duration(struct recorded_tlv *);
 double recorded_tlv_position_base(struct recorded_tlv *);
+double recorded_tlv_clock_base(struct recorded_tlv *);
 int recorded_tlv_seek_ready(struct recorded_tlv *);
 void recorded_tlv_interrupt(struct recorded_tlv *);
 void recorded_tlv_select_audio(struct recorded_tlv *, uint16_t packet_id);

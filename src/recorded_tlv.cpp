@@ -121,6 +121,29 @@ struct recorded_tlv : aribtlv::Sink, tlvdemux::MseSink {
             }
         }
     }
+    void onTrackRemoved(const aribtlv::TrackInfo &t) override {
+        if (t.kind != aribtlv::TrackKind::Audio) return;
+        std::lock_guard<std::mutex> lock(audio_mutex);
+        auto entry = audio_tracks.find(t.packet_id);
+        if (entry == audio_tracks.end() || entry->second != t.track_id) return;
+        bool selected = audio == t.track_id;
+        audio_tracks.erase(entry);
+        audio_dual.erase(t.packet_id);
+        if (requested_audio.load() == t.packet_id) { requested_audio = -1; switched_audio = 0xffff; }
+        if (selected) {
+            audio.reset();
+            if (!audio_tracks.empty()) {
+                auto next = audio_tracks.begin();
+                audio = next->second;
+                selected_audio_packet = next->first;
+                mux->selectTrack(t.kind, audio);
+                switched_audio = next->first;
+            } else {
+                selected_audio_packet = -1;
+                mux->selectTrack(t.kind, std::nullopt);
+            }
+        }
+    }
     void onAccessUnit(aribtlv::AccessUnit &&unit) override {
         mux->push(unit);
         if (unit.codec == aribtlv::Codec::AacLatm && unit.track_id == audio && unit.pts.timescale)
@@ -231,6 +254,7 @@ extern "C" int recorded_tlv_seek(struct recorded_tlv *s, double seconds) {
 }
 extern "C" double recorded_tlv_duration(struct recorded_tlv *s) { return s->index_state==1 ? s->duration : 0; }
 extern "C" double recorded_tlv_position_base(struct recorded_tlv *s) { return s->base; }
+extern "C" double recorded_tlv_clock_base(struct recorded_tlv *s) { return s->base + (s->index_state == 1 ? s->start : 0); }
 extern "C" int recorded_tlv_seek_ready(struct recorded_tlv *s) { return s->index_state; }
 extern "C" void recorded_tlv_interrupt(struct recorded_tlv *s) { s->interrupted=true; }
 extern "C" void recorded_tlv_select_audio(struct recorded_tlv *s, uint16_t packet) { s->requested_audio=packet; }
