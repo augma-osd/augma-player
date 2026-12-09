@@ -65,3 +65,16 @@ void audio_next(struct audio_selection *s, mpv_handle *mpv, struct ts_sideband *
     if (mpv_set_property_string(mpv, "af", filter) >= 0 && dual)
         report_mono(fd, seq, (uint32_t)s->mode);
 }
+
+void audio_next_tlv(struct audio_selection *s, mpv_handle *mpv, int dual, int fd, uint32_t seq)
+{
+    if (dual < 0) { report_audio(fd, seq, 0, 0); return; }
+    if (!dual) { report_audio(fd, seq, 1, 1); return; }
+    int mode = (s->mode + 1) % 3;
+    const char *filter = mode == 1 ? "lavfi=[pan=stereo|c0=c0|c1=c0]" :
+                         mode == 2 ? "lavfi=[pan=stereo|c0=c1|c1=c1]" : "";
+    if (mpv_set_property_string(mpv, "af", filter) >= 0) {
+        s->mode = mode;
+        report_mono(fd, seq, (uint32_t)mode);
+    }
+}

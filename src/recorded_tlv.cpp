@@ -9,6 +9,7 @@
 #include <cstring>
 #include <deque>
 #include <memory>
+#include <map>
 #include <stdexcept>
 #include <vector>
 #include <atomic>
@@ -34,6 +35,10 @@ struct recorded_tlv : aribtlv::Sink, tlvdemux::MseSink {
     std::unique_ptr<aribtlv::Demuxer> demux;
     std::unique_ptr<tlvdemux::MseRemuxer> mux;
     std::optional<uint64_t> video, audio;
+    std::map<uint16_t, uint64_t> audio_tracks;
+    std::atomic<int> requested_audio{-1}, switched_audio{-1};
+    std::atomic<int> selected_audio_packet{-1};
+    std::optional<int64_t> audio_pts;
     std::deque<std::vector<uint8_t>> output;
     size_t cursor = 0;
     bool eof = false;
@@ -94,7 +99,7 @@ struct recorded_tlv : aribtlv::Sink, tlvdemux::MseSink {
 #endif
     }
     void reset() {
-        video.reset(); audio.reset(); output.clear(); cursor=0; eof=false;
+        video.reset(); audio.reset(); audio_tracks.clear(); audio_pts.reset(); output.clear(); cursor=0; eof=false;
         mux = std::make_unique<tlvdemux::MseRemuxer>(*this, tlvdemux::MseOptions{0, tlvdemux::MseOutputMode::Multiplexed});
         demux = std::make_unique<aribtlv::Demuxer>(*this);
     }
@@ -102,11 +107,31 @@ struct recorded_tlv : aribtlv::Sink, tlvdemux::MseSink {
     void onTrack(const aribtlv::TrackInfo &t) override {
         if (t.kind == aribtlv::TrackKind::Video && !video) {
             video=t.track_id; mux->selectTrack(t.kind,video);
-        } else if (t.kind == aribtlv::TrackKind::Audio && !audio) {
-            audio=t.track_id; mux->selectTrack(t.kind,audio);
+        } else if (t.kind == aribtlv::TrackKind::Audio) {
+            audio_tracks[t.packet_id] = t.track_id;
+            int selected = selected_audio_packet.load();
+            if (!audio && (selected < 0 || selected == t.packet_id)) {
+                audio=t.track_id;
+                selected_audio_packet=t.packet_id;
+                mux->selectTrack(t.kind,audio);
+            }
         }
     }
-    void onAccessUnit(aribtlv::AccessUnit &&unit) override { mux->push(unit); }
+    void onAccessUnit(aribtlv::AccessUnit &&unit) override {
+        mux->push(unit);
+        if (unit.codec == aribtlv::Codec::AacLatm && unit.track_id == audio && unit.pts.timescale)
+            audio_pts = unit.pts.value * 1000000 / unit.pts.timescale;
+        int packet = requested_audio.load();
+        if (packet >= 0 && audio_pts) {
+            auto target = audio_tracks.find(static_cast<uint16_t>(packet));
+            if (target != audio_tracks.end() && mux->switchAudioTrack(target->second, *audio_pts)) {
+                audio = target->second;
+                selected_audio_packet = packet;
+                switched_audio = packet;
+                requested_audio = -1;
+            }
+        }
+    }
     void onError(const aribtlv::Error &err) override {
         if (!err.recoverable) throw std::runtime_error(err.message);
     }
@@ -203,5 +228,12 @@ extern "C" double recorded_tlv_duration(struct recorded_tlv *s) { return s->inde
 extern "C" double recorded_tlv_position_base(struct recorded_tlv *s) { return s->base; }
 extern "C" int recorded_tlv_seek_ready(struct recorded_tlv *s) { return s->index_state; }
 extern "C" void recorded_tlv_interrupt(struct recorded_tlv *s) { s->interrupted=true; }
+extern "C" void recorded_tlv_select_audio(struct recorded_tlv *s, uint16_t packet) { s->requested_audio=packet; }
+extern "C" int recorded_tlv_audio_switched(struct recorded_tlv *s, uint16_t *packet) {
+    int value=s->switched_audio.exchange(-1);
+    if (value < 0) return 0;
+    *packet=static_cast<uint16_t>(value);
+    return 1;
+}
 extern "C" void recorded_tlv_set_raw_callback(struct recorded_tlv *s, void (*callback)(void *,const uint8_t *,size_t), void *opaque) { s->raw_callback=callback;s->raw_opaque=opaque; }
 extern "C" void recorded_tlv_close(struct recorded_tlv *s) { delete s; }

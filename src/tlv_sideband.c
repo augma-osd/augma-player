@@ -17,6 +17,8 @@ struct tlv_sideband {
     uint8_t *scan_buf;
     size_t scan_len;
     size_t scan_cap;
+    struct { uint64_t id; uint16_t packet; int dual; } audio[16];
+    int audio_count;
 };
 
 static uint16_t rd_be16(const uint8_t *p)
@@ -130,8 +132,36 @@ static void track_event(struct tlv_sideband *s, const aribtlv_track_info *track,
     (void)augma_sideband_write(s->fd, &h, sizeof(h));
     (void)augma_sideband_write(s->fd, &t, sizeof(t));
 }
-static void track(void *ctx, const aribtlv_track_info *t) { track_event(ctx, t, AUGMA_SB_TLV_TRACK); }
-static void removed(void *ctx, const aribtlv_track_info *t) { track_event(ctx, t, AUGMA_SB_TLV_REMOVED); }
+static void track(void *ctx, const aribtlv_track_info *t)
+{
+    struct tlv_sideband *s = ctx;
+    if (t->kind == ARIBTLV_TRACK_AUDIO) {
+        pthread_mutex_lock(&s->mu);
+        int i;
+        for (i = 0; i < s->audio_count && s->audio[i].id != t->track_id; i++);
+        if (i < 16) {
+            if (i == s->audio_count) s->audio_count++;
+            s->audio[i].id = t->track_id;
+            s->audio[i].packet = t->packet_id;
+            s->audio[i].dual = t->has_audio && (t->audio_component_type & 0x1f) == 2;
+        }
+        pthread_mutex_unlock(&s->mu);
+    }
+    track_event(ctx, t, AUGMA_SB_TLV_TRACK);
+}
+static void removed(void *ctx, const aribtlv_track_info *t) {
+    struct tlv_sideband *s = ctx;
+    if (t->kind == ARIBTLV_TRACK_AUDIO) {
+        pthread_mutex_lock(&s->mu);
+        for (int i = 0; i < s->audio_count; i++) if (s->audio[i].id == t->track_id) {
+            memmove(&s->audio[i], &s->audio[i + 1], (s->audio_count - i - 1) * sizeof(s->audio[0]));
+            s->audio_count--;
+            break;
+        }
+        pthread_mutex_unlock(&s->mu);
+    }
+    track_event(ctx, t, AUGMA_SB_TLV_REMOVED);
+}
 
 static void ntp(void *ctx, const aribtlv_transport_ntp_clock *clock)
 {
@@ -236,6 +266,23 @@ void tlv_sideband_scrambling(struct tlv_sideband *s, uint64_t *scrambled_pkts, u
     if (scrambled_pkts) *scrambled_pkts = s->av_scrambled_pkts;
     if (clear_pkts) *clear_pkts = s->av_clear_pkts;
     pthread_mutex_unlock(&s->mu);
+}
+int tlv_sideband_first_audio_dual(struct tlv_sideband *s)
+{
+    int dual = -1;
+    tlv_sideband_audio(s, 0, NULL, &dual);
+    return dual;
+}
+int tlv_sideband_audio(struct tlv_sideband *s, int index, uint16_t *packet_id, int *dual)
+{
+    pthread_mutex_lock(&s->mu);
+    int count = s->audio_count;
+    if (index >= 0 && index < count) {
+        if (packet_id) *packet_id = s->audio[index].packet;
+        if (dual) *dual = s->audio[index].dual;
+    }
+    pthread_mutex_unlock(&s->mu);
+    return count;
 }
 void tlv_sideband_destroy(struct tlv_sideband *s)
 {

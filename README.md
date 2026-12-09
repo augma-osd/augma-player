@@ -16,6 +16,9 @@ point without writing a converted copy. On Unix the same
 raw input feeds libaribtlv for broadcast events. TS playback uses YADIF
 send-field, automatic parity, interlaced frames only (the KonomiTV 60p
 profile); source dimensions are retained. This TS filter is not applied to TLV.
+For TLV audio, `AUDIO_NEXT` cycles tracks and, for dual-mono components,
+stereo, main and secondary channels. Live playback requires a `tlvdemux` pipe
+with audio-control support.
 
 ## Build
 

@@ -18,6 +18,8 @@ double recorded_tlv_duration(struct recorded_tlv *);
 double recorded_tlv_position_base(struct recorded_tlv *);
 int recorded_tlv_seek_ready(struct recorded_tlv *);
 void recorded_tlv_interrupt(struct recorded_tlv *);
+void recorded_tlv_select_audio(struct recorded_tlv *, uint16_t packet_id);
+int recorded_tlv_audio_switched(struct recorded_tlv *, uint16_t *packet_id);
 void recorded_tlv_set_raw_callback(struct recorded_tlv *, void (*callback)(void *, const uint8_t *, size_t), void *opaque);
 void recorded_tlv_close(struct recorded_tlv *);
 #ifdef __cplusplus

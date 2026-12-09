@@ -25,6 +25,7 @@
 #include <signal.h>
 #include <sys/wait.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #ifdef __linux__
 #include <sys/prctl.h>
@@ -52,6 +53,7 @@ struct session {
     int tlv;
     int converted_fd;
     int converter_input;
+    int converter_control;
     int file_fd;
     int64_t file_size;
     unsigned char *prefix;
@@ -267,6 +269,7 @@ int run_session_worker(int control_fd, int reply_fd)
     memset(&s, 0, sizeof(s));
     s.converted_fd = -1;
     s.converter_input = -1;
+    s.converter_control = -1;
     s.file_fd = -1;
     s.converter = -1;
 
@@ -391,11 +394,11 @@ int run_session_worker(int control_fd, int reply_fd)
         recorded_tlv_set_raw_callback(s.recorded, recorded_raw, s.tlv_sideband);
     } else if (s.tlv) {
         signal(SIGPIPE, SIG_IGN);
-        int in[2], out[2];
-        if (pipe(in) || pipe(out)) goto cleanup;
+        int in[2], out[2], audio_ctl[2];
+        if (pipe(in) || pipe(out) || socketpair(AF_UNIX, SOCK_DGRAM, 0, audio_ctl)) goto cleanup;
         s.converter = fork();
         if (s.converter < 0) {
-            close(in[0]); close(in[1]); close(out[0]); close(out[1]);
+            close(in[0]); close(in[1]); close(out[0]); close(out[1]); close(audio_ctl[0]); close(audio_ctl[1]);
             goto cleanup;
         }
         if (!s.converter) {
@@ -406,13 +409,18 @@ int run_session_worker(int control_fd, int reply_fd)
             dup2(in[0], STDIN_FILENO);
             dup2(out[1], STDOUT_FILENO);
             close(in[0]); close(in[1]); close(out[0]); close(out[1]);
+            close(audio_ctl[0]);
+            if (audio_ctl[1] != 3) { dup2(audio_ctl[1], 3); close(audio_ctl[1]); }
             long maxfd = sysconf(_SC_OPEN_MAX);
-            for (int fd = 3; fd < maxfd; fd++) close(fd);
-            execlp("tlvdemux", "tlvdemux", "pipe", "-", (char *)NULL);
+            for (int fd = 4; fd < maxfd; fd++) close(fd);
+            execlp("tlvdemux", "tlvdemux", "pipe", "--audio-control-fd", "3", "-", (char *)NULL);
             _exit(127);
         }
         close(in[0]);
         close(out[1]);
+        close(audio_ctl[1]);
+        s.converter_control = audio_ctl[0];
+        fcntl(s.converter_control, F_SETFL, fcntl(s.converter_control, F_GETFL) | O_NONBLOCK);
         s.converter_input = in[1];
         s.converted_fd = out[0];
         if (pthread_create(&s.feeder, NULL, feed_converter, &s)) goto cleanup;
@@ -449,6 +457,7 @@ int run_session_worker(int control_fd, int reply_fd)
     int first = 0, stalled = 0;
     int64_t last = now_us(), clock_next = 0, scrambled_since = 0;
     struct audio_selection audio_selection = {0};
+    int pending_audio = -1;
 
     for (;;) {
         if (s.seek_pending) {
@@ -493,8 +502,18 @@ int run_session_worker(int control_fd, int reply_fd)
                 break;
             case AUGMA_PCTL_AUDIO_NEXT:
                 if (s.tlv) {
-                    AugmaPctlAudioStatus st = { 1, 1 };
-                    (void)augma_reply_send(reply_fd, AUGMA_PCTL_AUDIO_STATUS, seq, &st, sizeof(st));
+                    int dual = 0;
+                    int count = tlv_sideband_audio(s.tlv_sideband, audio_selection.index, NULL, &dual);
+                    if (pending_audio < 0 && count > 1 && (!dual || audio_selection.mode == 2)) {
+                        int next = (audio_selection.index + 1) % count;
+                        uint16_t packet;
+                        tlv_sideband_audio(s.tlv_sideband, next, &packet, NULL);
+                        if (s.recorded) recorded_tlv_select_audio(s.recorded, packet);
+                        else if (write(s.converter_control, &packet, sizeof(packet)) != sizeof(packet)) break;
+                        pending_audio = next;
+                    } else if (pending_audio < 0) {
+                        audio_next_tlv(&audio_selection, mpv, count ? dual : -1, reply_fd, seq);
+                    }
                 } else {
                     audio_next(&audio_selection, mpv, s.sideband, reply_fd, seq);
                 }
@@ -513,6 +532,23 @@ int run_session_worker(int control_fd, int reply_fd)
                 break;
             }
             augma_ctl_frame_close_fds(&cf);
+        }
+
+        if (s.tlv && pending_audio >= 0) {
+            uint16_t packet = 0, expected = 0;
+            int switched = s.recorded ? recorded_tlv_audio_switched(s.recorded, &packet) :
+                read(s.converter_control, &packet, sizeof(packet)) == sizeof(packet);
+            int dual = 0;
+            int count = tlv_sideband_audio(s.tlv_sideband, pending_audio, &expected, &dual);
+            if (switched && packet == expected) {
+                audio_selection.index = pending_audio;
+                audio_selection.mode = 0;
+                mpv_set_property_string(mpv, "af", "");
+                AugmaPctlAudioStatus st = { pending_audio + 1, count };
+                (void)augma_reply_send(reply_fd, AUGMA_PCTL_AUDIO_STATUS, seq, &st, sizeof(st));
+                if (dual) audio_next_tlv(&audio_selection, mpv, dual, reply_fd, seq);
+                pending_audio = -1;
+            }
         }
         if (crc < 0) goto done;
 
@@ -589,7 +625,8 @@ int run_session_worker(int control_fd, int reply_fd)
                 if (!s.tlv) {
                     audio_report_initial(&audio_selection, s.sideband, reply_fd, seq);
                 } else {
-                    AugmaPctlAudioStatus st = { 1, 1 };
+                    int count = tlv_sideband_audio(s.tlv_sideband, -1, NULL, NULL);
+                    AugmaPctlAudioStatus st = { count ? 1 : 0, count };
                     (void)augma_reply_send(reply_fd, AUGMA_PCTL_AUDIO_STATUS, seq, &st, sizeof(st));
                 }
                 if (service && !s.tlv) {
@@ -645,6 +682,7 @@ cleanup:
         }
         if (s.converted_fd >= 0) close(s.converted_fd);
         if (s.converter_input >= 0) close(s.converter_input);
+        if (s.converter_control >= 0) close(s.converter_control);
         while (waitpid(s.converter, NULL, 0) < 0 && errno == EINTR) {}
     }
     if (s.tlv_sideband) tlv_sideband_destroy(s.tlv_sideband);
