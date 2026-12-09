@@ -31,7 +31,7 @@ portable: $(addprefix ../dist/windows/,$(PAYLOAD))
 ../dist/windows:
 	mkdir -p $@
 
-../build/windows-main.o: main.c ../src/recorded_tlv.h
+../build/windows-main.o: main.c ../src/recorded_tlv.h ../src/sideband.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 ../build/windows-recorded-tlv.o: ../src/recorded_tlv.cpp ../src/recorded_tlv.h
@@ -40,7 +40,10 @@ portable: $(addprefix ../dist/windows/,$(PAYLOAD))
 ../build/windows-render-desktop.o: ../src/render_desktop.c ../src/render_desktop.h ../src/render.h
 	$(CC) $(CFLAGS) -I$(FLTK_ROOT)/include -c $< -o $@
 
-../dist/windows/augma-player.exe: ../build/windows-main.o ../build/windows-recorded-tlv.o ../build/windows-render-desktop.o | ../dist/windows
+../build/windows-sideband.o: ../src/sideband.c ../src/sideband.h
+	$(CC) $(CFLAGS) -I$(AUGMA_PROTOCOL_DIR)/include -c $< -o $@
+
+../dist/windows/augma-player.exe: ../build/windows-main.o ../build/windows-recorded-tlv.o ../build/windows-render-desktop.o ../build/windows-sideband.o | ../dist/windows
 	$(CXX) -static-libgcc -static-libstdc++ -o $@ $^ $(DTV_ROOT)/tlvdemux/build-windows/libtlvdemux.a $(DTV_ROOT)/tlvdemux/build-windows/_deps/libaribtlv-build/libaribtlv.a -L$(FLTK_ROOT)/lib -lSDL2 -lmpv -lopengl32 -lz -lwininet -lws2_32
 
 ../dist/windows/augma-player-ui.exe: ../ui/main.cpp ../ui/transport_windows.cpp ../ui/transport.h | ../dist/windows
@@ -48,5 +51,5 @@ portable: $(addprefix ../dist/windows/,$(PAYLOAD))
 	cp $(FLTK_ROOT)/bin/libfltk-1.4.dll ../dist/windows/
 	cp $(FLTK_ROOT)/bin/libgcc_s_seh-1.dll $(FLTK_ROOT)/bin/libstdc++-6.dll ../dist/windows/
 
-../dist/windows/tlvdemux.exe: ../dist/tlvdemux.exe | ../dist/windows
+../dist/windows/tlvdemux.exe: $(DTV_ROOT)/tlvdemux/build-windows/tlvdemux.exe | ../dist/windows
 	cp $< $@

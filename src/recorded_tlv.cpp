@@ -36,6 +36,8 @@ struct recorded_tlv : aribtlv::Sink, tlvdemux::MseSink {
     std::unique_ptr<tlvdemux::MseRemuxer> mux;
     std::optional<uint64_t> video, audio;
     std::map<uint16_t, uint64_t> audio_tracks;
+    std::map<uint16_t, bool> audio_dual;
+    std::mutex audio_mutex;
     std::atomic<int> requested_audio{-1}, switched_audio{-1};
     std::atomic<int> selected_audio_packet{-1};
     std::optional<int64_t> audio_pts;
@@ -99,7 +101,7 @@ struct recorded_tlv : aribtlv::Sink, tlvdemux::MseSink {
 #endif
     }
     void reset() {
-        video.reset(); audio.reset(); audio_tracks.clear(); audio_pts.reset(); output.clear(); cursor=0; eof=false;
+        video.reset(); audio.reset(); { std::lock_guard<std::mutex> lock(audio_mutex); audio_tracks.clear(); audio_dual.clear(); } audio_pts.reset(); output.clear(); cursor=0; eof=false;
         mux = std::make_unique<tlvdemux::MseRemuxer>(*this, tlvdemux::MseOptions{0, tlvdemux::MseOutputMode::Multiplexed});
         demux = std::make_unique<aribtlv::Demuxer>(*this);
     }
@@ -108,7 +110,9 @@ struct recorded_tlv : aribtlv::Sink, tlvdemux::MseSink {
         if (t.kind == aribtlv::TrackKind::Video && !video) {
             video=t.track_id; mux->selectTrack(t.kind,video);
         } else if (t.kind == aribtlv::TrackKind::Audio) {
+            std::lock_guard<std::mutex> lock(audio_mutex);
             audio_tracks[t.packet_id] = t.track_id;
+            audio_dual[t.packet_id] = t.audio && (t.audio->component_type & 0x1f) == 2;
             int selected = selected_audio_packet.load();
             if (!audio && (selected < 0 || selected == t.packet_id)) {
                 audio=t.track_id;
@@ -123,6 +127,7 @@ struct recorded_tlv : aribtlv::Sink, tlvdemux::MseSink {
             audio_pts = unit.pts.value * 1000000 / unit.pts.timescale;
         int packet = requested_audio.load();
         if (packet >= 0 && audio_pts) {
+            std::lock_guard<std::mutex> lock(audio_mutex);
             auto target = audio_tracks.find(static_cast<uint16_t>(packet));
             if (target != audio_tracks.end() && mux->switchAudioTrack(target->second, *audio_pts)) {
                 audio = target->second;
@@ -229,6 +234,21 @@ extern "C" double recorded_tlv_position_base(struct recorded_tlv *s) { return s-
 extern "C" int recorded_tlv_seek_ready(struct recorded_tlv *s) { return s->index_state; }
 extern "C" void recorded_tlv_interrupt(struct recorded_tlv *s) { s->interrupted=true; }
 extern "C" void recorded_tlv_select_audio(struct recorded_tlv *s, uint16_t packet) { s->requested_audio=packet; }
+extern "C" int recorded_tlv_next_audio(struct recorded_tlv *s) {
+    std::lock_guard<std::mutex> lock(s->audio_mutex);
+    if (s->audio_tracks.size() < 2) return 0;
+    int current = s->requested_audio.load();
+    if (current < 0) current = s->selected_audio_packet.load();
+    auto next = s->audio_tracks.upper_bound(static_cast<uint16_t>(current));
+    if (next == s->audio_tracks.end()) next = s->audio_tracks.begin();
+    s->requested_audio = next->first;
+    return 1;
+}
+extern "C" int recorded_tlv_audio_is_dual(struct recorded_tlv *s) {
+    std::lock_guard<std::mutex> lock(s->audio_mutex);
+    auto it = s->audio_dual.find(static_cast<uint16_t>(s->selected_audio_packet.load()));
+    return it != s->audio_dual.end() && it->second;
+}
 extern "C" int recorded_tlv_audio_switched(struct recorded_tlv *s, uint16_t *packet) {
     int value=s->switched_audio.exchange(-1);
     if (value < 0) return 0;

@@ -11,6 +11,11 @@ For portable use on 64-bit Windows 10/11, extract the **entire**
 DLL download is required. You can also pass a recording as its first argument. The adjacent
 `augma-player.exe` is the resident backend; `tlvdemux.exe` remuxes TLV
 streams for libmpv.
+For TLV recordings and live streams, the audio control switches broadcast
+audio tracks through the remuxer.
+For dual-mono TLV it also cycles stereo, main and secondary audio.
+For TS, the audio control uses broadcast component metadata to switch tracks
+and dual-mono channels.
 
 Use Setup if you want Start menu, uninstallation and selectable Explorer
 file associations; the portable ZIP does not modify the registry.

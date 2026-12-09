@@ -6,6 +6,7 @@
 #include "../src/recorded_tlv.h"
 #include "../src/render_desktop.h"
 #include "../src/render.h"
+#include "../src/sideband.h"
 #include <fcntl.h>
 #include <io.h>
 #include <stdio.h>
@@ -21,12 +22,19 @@ static void (*destroy_mpv)(mpv_handle *);
 static int (*stream_add)(mpv_handle *, const char *, void *, mpv_stream_cb_open_ro_fn);
 static int (*get_property)(mpv_handle *, const char *, mpv_format, void *);
 static int (*set_property)(mpv_handle *, const char *, const char *);
+static void (*free_node)(mpv_node *);
 static mpv_handle *player;
 static CRITICAL_SECTION lock;
 static CRITICAL_SECTION recording_lock;
+static CRITICAL_SECTION converter_lock;
+static CRITICAL_SECTION ts_lock;
+static struct ts_sideband *active_ts;
+static int ts_audio_index, ts_audio_mode;
+static struct converter *active_converter;
 static struct recorded_tlv *recording;
 static double recording_base;
 static int seeking;
+static int recorded_audio_mode;
 static unsigned long sequence;
 static volatile LONG stopping;
 static volatile LONG render_stopping;
@@ -37,7 +45,23 @@ static HINTERNET pending_net, pending_source;
 static unsigned char pending_prefix[65536];
 static DWORD pending_length;
 
-struct url_input { HINTERNET net, source; unsigned char prefix[65536]; DWORD length, offset; };
+struct url_input { HINTERNET net, source; unsigned char prefix[65536]; DWORD length, offset; struct ts_sideband *ts; };
+static struct ts_sideband *new_ts(void)
+{
+    struct ts_sideband *ts = ts_sideband_create(-1, 0, NULL, NULL);
+    EnterCriticalSection(&ts_lock);
+    active_ts = ts; ts_audio_index = ts_audio_mode = 0;
+    LeaveCriticalSection(&ts_lock);
+    return ts;
+}
+static void close_ts(struct ts_sideband *ts)
+{
+    if (!ts) return;
+    EnterCriticalSection(&ts_lock);
+    if (active_ts == ts) active_ts = NULL;
+    ts_sideband_destroy(ts);
+    LeaveCriticalSection(&ts_lock);
+}
 static struct url_input *take_url(void)
 {
     struct url_input *u = calloc(1, sizeof(*u));
@@ -51,21 +75,97 @@ static int64_t url_read(void *arg, char *buf, uint64_t size)
     struct url_input *u = arg; DWORD n;
     if (u->offset < u->length) {
         n = u->length - u->offset; if (n > size) n = (DWORD)size;
-        memcpy(buf, u->prefix + u->offset, n); u->offset += n; return n;
+        memcpy(buf, u->prefix + u->offset, n); u->offset += n;
+        if (u->ts) ts_sideband_feed(u->ts, (const uint8_t *)buf, n);
+        return n;
     }
     if (!InternetReadFile(u->source, buf, size > 65536 ? 65536 : (DWORD)size, &n)) return -1;
+    if (u->ts && n) ts_sideband_feed(u->ts, (const uint8_t *)buf, n);
     return n;
 }
 static void url_close(void *arg)
 {
-    struct url_input *u = arg; if (u->source) InternetCloseHandle(u->source); InternetCloseHandle(u->net); free(u);
+    struct url_input *u = arg; close_ts(u->ts); if (u->source) InternetCloseHandle(u->source); InternetCloseHandle(u->net); free(u);
 }
 static void url_cancel(void *arg) { struct url_input *u = arg; InternetCloseHandle(u->source); u->source = NULL; }
 static int url_open_stream(void *unused, char *uri, mpv_stream_cb_info *info)
 {
     (void)unused; (void)uri;
-    info->cookie = take_url(); info->read_fn = url_read; info->close_fn = url_close; info->cancel_fn = url_cancel;
+    struct url_input *u = take_url(); u->ts = new_ts();
+    info->cookie = u; info->read_fn = url_read; info->close_fn = url_close; info->cancel_fn = url_cancel;
     return 0;
+}
+
+struct ts_file { HANDLE handle; struct ts_sideband *ts; };
+static int64_t ts_file_read(void *cookie, char *buf, uint64_t size)
+{
+    struct ts_file *f = cookie; DWORD n;
+    if (!ReadFile(f->handle, buf, size > 65536 ? 65536 : (DWORD)size, &n, NULL)) return -1;
+    if (n) ts_sideband_feed(f->ts, (const uint8_t *)buf, n);
+    return n;
+}
+static int64_t ts_file_seek(void *cookie, int64_t offset)
+{
+    struct ts_file *f = cookie; LARGE_INTEGER pos, result; pos.QuadPart = offset;
+    if (!SetFilePointerEx(f->handle, pos, &result, FILE_BEGIN)) return -1;
+    ts_sideband_catch_up(f->ts, 0);
+    return result.QuadPart;
+}
+static int64_t ts_file_size(void *cookie)
+{
+    LARGE_INTEGER size; struct ts_file *f = cookie;
+    return GetFileSizeEx(f->handle, &size) ? size.QuadPart : -1;
+}
+static void ts_file_close(void *cookie)
+{
+    struct ts_file *f = cookie; close_ts(f->ts); CloseHandle(f->handle); free(f);
+}
+static int ts_file_open(void *unused, char *uri, mpv_stream_cb_info *info)
+{
+    (void)unused; const char *path = strstr(uri, "://"); wchar_t wide[8192];
+    if (!path || !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path + 3, -1, wide, 8192)) return MPV_ERROR_LOADING_FAILED;
+    HANDLE h = CreateFileW(wide, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return MPV_ERROR_LOADING_FAILED;
+    struct ts_file *f = calloc(1, sizeof(*f)); f->handle = h; f->ts = new_ts();
+    info->cookie = f; info->read_fn = ts_file_read; info->seek_fn = ts_file_seek;
+    info->size_fn = ts_file_size; info->close_fn = ts_file_close;
+    return 0;
+}
+
+static void ts_next_audio(void)
+{
+    EnterCriticalSection(&ts_lock);
+    if (!active_ts) { LeaveCriticalSection(&ts_lock); return; }
+    int pid = 0, dual = 0;
+    int total = ts_sideband_audio(active_ts, ts_audio_index, &pid, &dual);
+    if (dual && ts_audio_mode < 2) ts_audio_mode++;
+    else if (total > 1) {
+        int index = (ts_audio_index + 1) % total;
+        ts_sideband_audio(active_ts, index, &pid, &dual);
+        mpv_node list;
+        if (get_property(player, "track-list", MPV_FORMAT_NODE, &list) >= 0) {
+            int target = -1;
+            if (list.format == MPV_FORMAT_NODE_ARRAY) for (int i = 0; i < list.u.list->num; i++) {
+                mpv_node *item = &list.u.list->values[i]; int id = -1, src = -1, audio = 0;
+                if (item->format != MPV_FORMAT_NODE_MAP) continue;
+                for (int j = 0; j < item->u.list->num; j++) {
+                    const char *key = item->u.list->keys[j]; mpv_node *v = &item->u.list->values[j];
+                    if (!strcmp(key, "id") && v->format == MPV_FORMAT_INT64) id = (int)v->u.int64;
+                    if (!strcmp(key, "src-id") && v->format == MPV_FORMAT_INT64) src = (int)v->u.int64;
+                    if (!strcmp(key, "type") && v->format == MPV_FORMAT_STRING) audio = !strcmp(v->u.string, "audio");
+                }
+                if (audio && src == pid) { target = id; break; }
+            }
+            free_node(&list);
+            if (target >= 0) {
+                char id[16]; snprintf(id, sizeof(id), "%d", target);
+                if (set_property(player, "aid", id) >= 0) { ts_audio_index = index; ts_audio_mode = dual ? 1 : 0; }
+            }
+        }
+    } else if (dual) ts_audio_mode = 0;
+    const char *filter = ts_audio_mode == 1 ? "lavfi=[pan=stereo|c0=c0|c1=c0]" : ts_audio_mode == 2 ? "lavfi=[pan=stereo|c0=c1|c1=c1]" : "";
+    set_property(player, "af", filter);
+    LeaveCriticalSection(&ts_lock);
 }
 
 static int detect_tlv(const char *name, int url, unsigned long seq)
@@ -160,7 +260,7 @@ static int recording_open_stream(void *unused, char *uri, mpv_stream_cb_info *in
     return recording ? 0 : MPV_ERROR_LOADING_FAILED;
 }
 
-struct converter { HANDLE process, output, input, feeder; struct url_input *url; };
+struct converter { HANDLE process, output, input, feeder, audio_control, audio_status; struct url_input *url; int dual, audio_mode, pending; };
 
 static DWORD WINAPI feed_url(void *arg)
 {
@@ -193,6 +293,11 @@ static void converter_cancel(void *arg)
 static void converter_close(void *arg)
 {
     struct converter *c = arg;
+    EnterCriticalSection(&converter_lock);
+    if (active_converter == c) active_converter = NULL;
+    if (c->audio_control) CloseHandle(c->audio_control);
+    if (c->audio_status) CloseHandle(c->audio_status);
+    LeaveCriticalSection(&converter_lock);
     CloseHandle(c->output);
     TerminateProcess(c->process, 0);
     if (c->url) url_cancel(c->url);
@@ -214,25 +319,32 @@ static int converter_open(void *unused, char *uri, mpv_stream_cb_info *info)
     if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, source_utf8, -1, source, 8192)) return MPV_ERROR_LOADING_FAILED;
     struct converter *c = calloc(1, sizeof(*c));
     SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
-    HANDLE output_write, input_read = NULL;
+    HANDLE output_write, input_read = NULL, audio_read = NULL, status_write = NULL;
     if (!CreatePipe(&c->output, &output_write, &sa, 0)) { free(c); return MPV_ERROR_LOADING_FAILED; }
     SetHandleInformation(c->output, HANDLE_FLAG_INHERIT, 0);
     if (tlv_url) {
         c->url = take_url();
         if (!c->url->source || !CreatePipe(&input_read, &c->input, &sa, 0)) { CloseHandle(output_write); converter_close(c); return MPV_ERROR_LOADING_FAILED; }
         SetHandleInformation(c->input, HANDLE_FLAG_INHERIT, 0);
+        if (!CreatePipe(&audio_read, &c->audio_control, &sa, 0)) { CloseHandle(input_read); CloseHandle(output_write); converter_close(c); return MPV_ERROR_LOADING_FAILED; }
+        SetHandleInformation(c->audio_control, HANDLE_FLAG_INHERIT, 0);
+        if (!CreatePipe(&c->audio_status, &status_write, &sa, 0)) { CloseHandle(audio_read); CloseHandle(input_read); CloseHandle(output_write); converter_close(c); return MPV_ERROR_LOADING_FAILED; }
+        SetHandleInformation(c->audio_status, HANDLE_FLAG_INHERIT, 0);
     }
     wchar_t command[16384];
-    if (tlv_url) swprintf(command, 16384, L"tlvdemux.exe pipe -");
+    if (tlv_url) swprintf(command, 16384, L"tlvdemux.exe pipe --live --audio-control-handle %llu --audio-status-handle %llu -", (unsigned long long)(uintptr_t)audio_read, (unsigned long long)(uintptr_t)status_write);
     else swprintf(command, 16384, L"tlvdemux.exe pipe \"%ls\"", source);
     STARTUPINFOW si = { .cb = sizeof(si), .dwFlags = STARTF_USESTDHANDLES,
         .hStdInput = tlv_url ? input_read : GetStdHandle(STD_INPUT_HANDLE),
         .hStdOutput = output_write, .hStdError = GetStdHandle(STD_ERROR_HANDLE) };
     PROCESS_INFORMATION pi;
     BOOL ok = CreateProcessW(NULL, command, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
-    CloseHandle(output_write); if (input_read) CloseHandle(input_read);
+    CloseHandle(output_write); if (input_read) CloseHandle(input_read); if (audio_read) CloseHandle(audio_read); if (status_write) CloseHandle(status_write);
     if (!ok) { converter_close(c); return MPV_ERROR_LOADING_FAILED; }
     CloseHandle(pi.hThread); c->process = pi.hProcess;
+    EnterCriticalSection(&converter_lock);
+    active_converter = c;
+    LeaveCriticalSection(&converter_lock);
     if (tlv_url) c->feeder = CreateThread(NULL, 0, feed_url, c, 0, NULL);
     info->cookie = c; info->read_fn = converter_read; info->close_fn = converter_close;
     info->cancel_fn = converter_cancel;
@@ -245,6 +357,28 @@ static DWORD WINAPI events(void *unused)
     while (!InterlockedCompareExchange(&stopping, 0, 0)) {
         mpv_event *event = event_mpv(player, 0.1);
         EnterCriticalSection(&lock);
+        EnterCriticalSection(&converter_lock);
+        if (active_converter && active_converter->audio_status) {
+            DWORD available = 0, n = 0;
+            uint16_t status[2];
+            while (PeekNamedPipe(active_converter->audio_status, NULL, 0, NULL, &available, NULL) && available >= sizeof(status) &&
+                   ReadFile(active_converter->audio_status, status, sizeof(status), &n, NULL) && n == sizeof(status)) {
+                active_converter->dual = (status[1] & 1) != 0;
+                if (active_converter->pending && (status[1] & 4)) {
+                    active_converter->pending = 0;
+                    active_converter->audio_mode = active_converter->dual && !(status[1] & 2) ? 1 : 0;
+                    set_property(player, "af", active_converter->audio_mode ? "lavfi=[pan=stereo|c0=c0|c1=c0]" : "");
+                }
+            }
+        }
+        LeaveCriticalSection(&converter_lock);
+        if (recording) {
+            uint16_t packet;
+            if (recorded_tlv_audio_switched(recording, &packet)) {
+                recorded_audio_mode = recorded_tlv_audio_is_dual(recording) ? 1 : 0;
+                set_property(player, "af", recorded_audio_mode ? "lavfi=[pan=stereo|c0=c0|c1=c0]" : "");
+            }
+        }
         if (event->event_id == MPV_EVENT_FILE_LOADED && sequence) {
             printf("OPEN %lu\n", sequence);
             fflush(stdout);
@@ -310,6 +444,7 @@ int main(void)
     LOAD(stream_add, "mpv_stream_cb_add_ro");
     LOAD(get_property, "mpv_get_property");
     LOAD(set_property, "mpv_set_property_string");
+    LOAD(free_node, "mpv_free_node_contents");
     player = create_mpv();
     if (!player) return 1;
     option_mpv(player, "terminal", "no");
@@ -327,8 +462,11 @@ int main(void)
     if (stream_add(player, "augmatlv", NULL, converter_open) < 0) return 1;
     if (stream_add(player, "augmaurl", NULL, url_open_stream) < 0) return 1;
     if (stream_add(player, "augmarecord", NULL, recording_open_stream) < 0) return 1;
+    if (stream_add(player, "augmats", NULL, ts_file_open) < 0) return 1;
     InitializeCriticalSection(&lock);
     InitializeCriticalSection(&recording_lock);
+    InitializeCriticalSection(&converter_lock);
+    InitializeCriticalSection(&ts_lock);
     render_ready = CreateEventW(NULL, FALSE, FALSE, NULL);
     HANDLE thread = CreateThread(NULL, 0, events, NULL, 0, NULL);
     if (!thread) return 1;
@@ -365,6 +503,7 @@ int main(void)
                 recording = recorded_tlv_open(file);
                 _close(file);
                 recording_base = 0;
+                recorded_audio_mode = 0;
             } else recording = NULL;
             InterlockedExchange(&render_stopping, 0);
             render_thread = CreateThread(NULL, 0, render_window, NULL, 0, NULL);
@@ -373,7 +512,9 @@ int main(void)
                 printf("ERROR %lu\n", seq); fflush(stdout);
                 LeaveCriticalSection(&lock); continue;
             }
-            const char *args[] = {"loadfile", recording ? "augmarecord://file" : !strcmp(format, "tlv") ? uri : is_url && pending_source ? "augmaurl://stream" : line + offset, "replace", NULL};
+            char ts_uri[8250];
+            snprintf(ts_uri, sizeof(ts_uri), "augmats://%s", line + offset);
+            const char *args[] = {"loadfile", recording ? "augmarecord://file" : !strcmp(format, "tlv") ? uri : is_url && pending_source ? "augmaurl://stream" : ts_uri, "replace", NULL};
             if (command_mpv(player, args) < 0) { printf("ERROR %lu\n", seq); fflush(stdout); }
             LeaveCriticalSection(&lock);
         } else if (sscanf(line, "STOP %lu", &seq) == 1) {
@@ -383,7 +524,33 @@ int main(void)
             printf("READY %lu\n", seq); fflush(stdout);
             LeaveCriticalSection(&lock);
         } else if (!strcmp(line, "AUDIO_NEXT")) {
-            const char *args[] = {"cycle", "audio", NULL}; command_mpv(player, args);
+            EnterCriticalSection(&lock);
+            if (recording) {
+                int dual = recorded_tlv_audio_is_dual(recording);
+                if (dual && recorded_audio_mode < 2) {
+                    recorded_audio_mode++;
+                    set_property(player, "af", recorded_audio_mode == 1 ? "lavfi=[pan=stereo|c0=c0|c1=c0]" : "lavfi=[pan=stereo|c0=c1|c1=c1]");
+                } else if (!recorded_tlv_next_audio(recording) && dual) {
+                    recorded_audio_mode = 0;
+                    set_property(player, "af", "");
+                }
+            }
+            else {
+                EnterCriticalSection(&converter_lock);
+                if (active_converter && active_converter->audio_control) {
+                    if (!active_converter->pending && active_converter->dual && active_converter->audio_mode < 2) {
+                        active_converter->audio_mode++;
+                        set_property(player, "af", active_converter->audio_mode == 1 ? "lavfi=[pan=stereo|c0=c0|c1=c0]" : "lavfi=[pan=stereo|c0=c1|c1=c1]");
+                    } else if (!active_converter->pending) {
+                        uint16_t command = 0xffff;
+                        DWORD written;
+                        if (WriteFile(active_converter->audio_control, &command, sizeof(command), &written, NULL) && written == sizeof(command))
+                            active_converter->pending = 1;
+                    }
+                } else ts_next_audio();
+                LeaveCriticalSection(&converter_lock);
+            }
+            LeaveCriticalSection(&lock);
         }
     }
     InterlockedExchange(&stopping, 1);
@@ -394,6 +561,8 @@ int main(void)
     CloseHandle(thread);
     destroy_mpv(player);
     DeleteCriticalSection(&lock);
+    DeleteCriticalSection(&converter_lock);
+    DeleteCriticalSection(&ts_lock);
     FreeLibrary(dll);
     return 0;
 }
