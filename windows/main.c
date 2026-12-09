@@ -159,12 +159,14 @@ static void ts_next_audio(void)
             free_node(&list);
             if (target >= 0) {
                 char id[16]; snprintf(id, sizeof(id), "%d", target);
-                if (set_property(player, "aid", id) >= 0) { ts_audio_index = index; ts_audio_mode = dual ? 1 : 0; }
+                if (set_property(player, "aid", id) >= 0) { ts_audio_index = index; ts_audio_mode = dual ? 1 : 0; printf("AUDIO %d %d\n", index + 1, total); }
             }
         }
     } else if (dual) ts_audio_mode = 0;
     const char *filter = ts_audio_mode == 1 ? "lavfi=[pan=stereo|c0=c0|c1=c0]" : ts_audio_mode == 2 ? "lavfi=[pan=stereo|c0=c1|c1=c1]" : "";
     set_property(player, "af", filter);
+    if (dual) printf("MONO %d\n", ts_audio_mode);
+    fflush(stdout);
     LeaveCriticalSection(&ts_lock);
 }
 
@@ -360,15 +362,18 @@ static DWORD WINAPI events(void *unused)
         EnterCriticalSection(&converter_lock);
         if (active_converter && active_converter->audio_status) {
             DWORD available = 0, n = 0;
-            uint16_t status[2];
+            uint16_t status[4];
             while (PeekNamedPipe(active_converter->audio_status, NULL, 0, NULL, &available, NULL) && available >= sizeof(status) &&
                    ReadFile(active_converter->audio_status, status, sizeof(status), &n, NULL) && n == sizeof(status)) {
                 active_converter->dual = (status[1] & 1) != 0;
+                printf("AUDIO %u %u\n", status[2], status[3]);
                 if (active_converter->pending && (status[1] & 4)) {
                     active_converter->pending = 0;
                     active_converter->audio_mode = active_converter->dual && !(status[1] & 2) ? 1 : 0;
                     set_property(player, "af", active_converter->audio_mode ? "lavfi=[pan=stereo|c0=c0|c1=c0]" : "");
+                    if (active_converter->dual) printf("MONO %d\n", active_converter->audio_mode);
                 }
+                fflush(stdout);
             }
         }
         LeaveCriticalSection(&converter_lock);
@@ -377,6 +382,10 @@ static DWORD WINAPI events(void *unused)
             if (recorded_tlv_audio_switched(recording, &packet)) {
                 recorded_audio_mode = recorded_tlv_audio_is_dual(recording) ? 1 : 0;
                 set_property(player, "af", recorded_audio_mode ? "lavfi=[pan=stereo|c0=c0|c1=c0]" : "");
+                unsigned index, count;
+                if (recorded_tlv_audio_status(recording, &index, &count)) printf("AUDIO %u %u\n", index, count);
+                if (recorded_audio_mode) printf("MONO %d\n", recorded_audio_mode);
+                fflush(stdout);
             }
         }
         if (event->event_id == MPV_EVENT_FILE_LOADED && sequence) {
@@ -530,9 +539,11 @@ int main(void)
                 if (dual && recorded_audio_mode < 2) {
                     recorded_audio_mode++;
                     set_property(player, "af", recorded_audio_mode == 1 ? "lavfi=[pan=stereo|c0=c0|c1=c0]" : "lavfi=[pan=stereo|c0=c1|c1=c1]");
+                    printf("MONO %d\n", recorded_audio_mode); fflush(stdout);
                 } else if (!recorded_tlv_next_audio(recording) && dual) {
                     recorded_audio_mode = 0;
                     set_property(player, "af", "");
+                    printf("MONO 0\n"); fflush(stdout);
                 }
             }
             else {
@@ -541,6 +552,7 @@ int main(void)
                     if (!active_converter->pending && active_converter->dual && active_converter->audio_mode < 2) {
                         active_converter->audio_mode++;
                         set_property(player, "af", active_converter->audio_mode == 1 ? "lavfi=[pan=stereo|c0=c0|c1=c0]" : "lavfi=[pan=stereo|c0=c1|c1=c1]");
+                        printf("MONO %d\n", active_converter->audio_mode); fflush(stdout);
                     } else if (!active_converter->pending) {
                         uint16_t command = 0xffff;
                         DWORD written;

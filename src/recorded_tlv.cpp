@@ -249,6 +249,17 @@ extern "C" int recorded_tlv_audio_is_dual(struct recorded_tlv *s) {
     auto it = s->audio_dual.find(static_cast<uint16_t>(s->selected_audio_packet.load()));
     return it != s->audio_dual.end() && it->second;
 }
+extern "C" int recorded_tlv_audio_status(struct recorded_tlv *s, unsigned *index, unsigned *count) {
+    std::lock_guard<std::mutex> lock(s->audio_mutex);
+    *count = static_cast<unsigned>(s->audio_tracks.size());
+    *index = 0;
+    for (const auto& track : s->audio_tracks) {
+        ++*index;
+        if (track.first == s->selected_audio_packet.load()) return 1;
+    }
+    *index = 0;
+    return 0;
+}
 extern "C" int recorded_tlv_audio_switched(struct recorded_tlv *s, uint16_t *packet) {
     int value=s->switched_audio.exchange(-1);
     if (value < 0) return 0;

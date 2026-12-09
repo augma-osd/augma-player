@@ -16,6 +16,8 @@ audio tracks through the remuxer.
 For dual-mono TLV it also cycles stereo, main and secondary audio.
 For TS, the audio control uses broadcast component metadata to switch tracks
 and dual-mono channels.
+After switching, the launcher receives the selected audio track and channel
+mode from the player.
 
 Use Setup if you want Start menu, uninstallation and selectable Explorer
 file associations; the portable ZIP does not modify the registry.

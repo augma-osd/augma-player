@@ -2,7 +2,21 @@
 #include <augma/protocol/sideband.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+typedef CRITICAL_SECTION sideband_mutex;
+#define sideband_mutex_init(m) InitializeCriticalSection(m)
+#define sideband_mutex_destroy(m) DeleteCriticalSection(m)
+#define sideband_mutex_lock(m) EnterCriticalSection(m)
+#define sideband_mutex_unlock(m) LeaveCriticalSection(m)
+#else
 #include <pthread.h>
+typedef pthread_mutex_t sideband_mutex;
+#define sideband_mutex_init(m) pthread_mutex_init((m), NULL)
+#define sideband_mutex_destroy(m) pthread_mutex_destroy(m)
+#define sideband_mutex_lock(m) pthread_mutex_lock(m)
+#define sideband_mutex_unlock(m) pthread_mutex_unlock(m)
+#endif
 
 struct section {
     uint8_t	    b[4096];
@@ -15,7 +29,7 @@ struct ts_sideband {
     struct section  pat, map, eit;
     uint8_t	    packet[188];
     size_t	    fill;
-    pthread_mutex_t mutex;
+    sideband_mutex mutex;
     int reset_pending;
     unsigned	    audio[16], tags[16], dual[16], audio_count;
     uint8_t	    pes[65536];
@@ -316,7 +330,7 @@ packet(struct ts_sideband *s, const uint8_t * p)
 struct ts_sideband *ts_sideband_create(int fd, unsigned sid, void (*broadcast) (void *, const uint8_t *, size_t), void *opaque){
     struct ts_sideband *s = calloc(1, sizeof(*s));
     if (s) {
-	pthread_mutex_init(&s->mutex, NULL);
+	sideband_mutex_init(&s->mutex);
 	s->fd = fd;
 	s->sid = sid;
 	s->cc = -1;
@@ -325,7 +339,7 @@ struct ts_sideband *ts_sideband_create(int fd, unsigned sid, void (*broadcast) (
     } return s;
 }
 void		ts_sideband_feed(struct ts_sideband *s, const uint8_t * p, size_t n){
-    pthread_mutex_lock(&s->mutex);
+    sideband_mutex_lock(&s->mutex);
     if (s->reset_pending) {
         uint16_t sid = (uint16_t)s->sid;
         AugmaSidebandHdr h = {AUGMA_SB_RESET, sizeof(sid)};
@@ -361,59 +375,59 @@ void		ts_sideband_feed(struct ts_sideband *s, const uint8_t * p, size_t n){
 	    packet(s, s->packet);
 	    s->fill = 0;
 	}
-    } pthread_mutex_unlock(&s->mutex);
+    } sideband_mutex_unlock(&s->mutex);
 }
 void ts_sideband_catch_up(struct ts_sideband *s, unsigned service_id)
 {
-    pthread_mutex_lock(&s->mutex);
+    sideband_mutex_lock(&s->mutex);
     s->sid = service_id;
     s->reset_pending = 1;
-    pthread_mutex_unlock(&s->mutex);
+    sideband_mutex_unlock(&s->mutex);
 }
 void		ts_sideband_destroy(struct ts_sideband *s){
     if (s && s->pn && !s->expected && s->fd >= 0)
 	emit(s);
     if (s)
-	pthread_mutex_destroy(&s->mutex);
+	sideband_mutex_destroy(&s->mutex);
     free(s);
 }
 int		ts_sideband_audio(struct ts_sideband *s, int index, int *pid, int *dual){
-    pthread_mutex_lock(&s->mutex);
+    sideband_mutex_lock(&s->mutex);
     int		    count = s->audio_count;
     if (index >= 0 && index < count) {
 	if (pid)
 	    *pid = s->audio[index];
 	if (dual)
 	    *dual = s->dual[index];
-    } pthread_mutex_unlock(&s->mutex);
+    } sideband_mutex_unlock(&s->mutex);
     return count;
 }
 int ts_sideband_pmt_pid(struct ts_sideband *s)
 {
-    pthread_mutex_lock(&s->mutex);
+    sideband_mutex_lock(&s->mutex);
     int pid = (int)s->pmt;
-    pthread_mutex_unlock(&s->mutex);
+    sideband_mutex_unlock(&s->mutex);
     return pid;
 }
 int		ts_sideband_video_pts(struct ts_sideband *s, int64_t * pts_us){
-    pthread_mutex_lock(&s->mutex);
+    sideband_mutex_lock(&s->mutex);
     int		    valid = s->have_pts;
     if (valid)
 	*pts_us = (s->epoch + (int64_t) s->last) * 100 / 9;
-    pthread_mutex_unlock(&s->mutex);
+    sideband_mutex_unlock(&s->mutex);
     return valid;
 }
 int		ts_sideband_video_pid(struct ts_sideband *s){
-    pthread_mutex_lock(&s->mutex);
+    sideband_mutex_lock(&s->mutex);
     int		    pid = s->video;
-    pthread_mutex_unlock(&s->mutex);
+    sideband_mutex_unlock(&s->mutex);
     return pid;
 }
 void		ts_sideband_scrambling(struct ts_sideband *s, uint64_t *scrambled_pkts, uint64_t *clear_pkts){
-    pthread_mutex_lock(&s->mutex);
+    sideband_mutex_lock(&s->mutex);
     if (scrambled_pkts)
 	*scrambled_pkts = s->av_scrambled_pkts;
     if (clear_pkts)
 	*clear_pkts = s->av_clear_pkts;
-    pthread_mutex_unlock(&s->mutex);
+    sideband_mutex_unlock(&s->mutex);
 }

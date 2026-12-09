@@ -21,6 +21,7 @@ void recorded_tlv_interrupt(struct recorded_tlv *);
 void recorded_tlv_select_audio(struct recorded_tlv *, uint16_t packet_id);
 int recorded_tlv_next_audio(struct recorded_tlv *);
 int recorded_tlv_audio_is_dual(struct recorded_tlv *);
+int recorded_tlv_audio_status(struct recorded_tlv *, unsigned *index, unsigned *count);
 int recorded_tlv_audio_switched(struct recorded_tlv *, uint16_t *packet_id);
 void recorded_tlv_set_raw_callback(struct recorded_tlv *, void (*callback)(void *, const uint8_t *, size_t), void *opaque);
 void recorded_tlv_close(struct recorded_tlv *);
