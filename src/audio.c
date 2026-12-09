@@ -50,20 +50,24 @@ void audio_next(struct audio_selection *s, mpv_handle *mpv, struct ts_sideband *
     int pid, dual;
     int total = ts_sideband_audio(ts, s->index, &pid, &dual);
     if (total <= 0) { report_audio(fd, seq, 0, 0); return; }
-    if (dual && s->mode < 2) s->mode++;
+    int mode = s->mode;
+    if (dual && mode < 2) mode++;
     else if (total > 1) {
-        s->index = (s->index + 1) % total;
-        ts_sideband_audio(ts, s->index, &pid, &dual);
-        s->mode = dual ? 1 : 0;
+        int index = (s->index + 1) % total;
+        ts_sideband_audio(ts, index, &pid, &dual);
+        mode = dual ? 1 : 0;
         int64_t id = track_id(mpv, pid);
         if (id < 0 || mpv_set_property(mpv, "aid", MPV_FORMAT_INT64, &id) < 0) return;
-        report_audio(fd, seq, (uint16_t)(s->index + 1), (uint16_t)total);
-    } else if (dual) s->mode = 0;
+        s->index = index;
+        report_audio(fd, seq, (uint16_t)(index + 1), (uint16_t)total);
+    } else if (dual) mode = 0;
     else { report_audio(fd, seq, 1, 1); return; }
-    const char *filter = s->mode == 1 ? "lavfi=[pan=stereo|c0=c0|c1=c0]" :
-                         s->mode == 2 ? "lavfi=[pan=stereo|c0=c1|c1=c1]" : "";
-    if (mpv_set_property_string(mpv, "af", filter) >= 0 && dual)
-        report_mono(fd, seq, (uint32_t)s->mode);
+    const char *filter = mode == 1 ? "lavfi=[pan=stereo|c0=c0|c1=c0]" :
+                         mode == 2 ? "lavfi=[pan=stereo|c0=c1|c1=c1]" : "";
+    if (mpv_set_property_string(mpv, "af", filter) >= 0) {
+        s->mode = mode;
+        if (dual) report_mono(fd, seq, (uint32_t)mode);
+    }
 }
 
 void audio_next_tlv(struct audio_selection *s, mpv_handle *mpv, int dual, int fd, uint32_t seq)

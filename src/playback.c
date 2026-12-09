@@ -458,6 +458,7 @@ int run_session_worker(int control_fd, int reply_fd)
     int64_t last = now_us(), clock_next = 0, scrambled_since = 0;
     struct audio_selection audio_selection = {0};
     int pending_audio = -1;
+    int reported_tlv_audio_count = -1;
 
     for (;;) {
         if (s.seek_pending) {
@@ -566,6 +567,14 @@ int run_session_worker(int control_fd, int reply_fd)
 
         int64_t now = now_us();
         if (now >= clock_next) {
+            if (s.tlv) {
+                int count = tlv_sideband_audio(s.tlv_sideband, -1, NULL, NULL);
+                if (count != reported_tlv_audio_count) {
+                    AugmaPctlAudioStatus st = { count ? audio_selection.index + 1 : 0, count };
+                    (void)augma_reply_send(reply_fd, AUGMA_PCTL_AUDIO_STATUS, seq, &st, sizeof(st));
+                    reported_tlv_audio_count = count;
+                }
+            }
             double pts;
             int audio = mpv_get_property(mpv, "audio-pts", MPV_FORMAT_DOUBLE, &pts) >= 0;
             if (audio || mpv_get_property(mpv, "time-pos", MPV_FORMAT_DOUBLE, &pts) >= 0) {
@@ -626,8 +635,9 @@ int run_session_worker(int control_fd, int reply_fd)
                     audio_report_initial(&audio_selection, s.sideband, reply_fd, seq);
                 } else {
                     int count = tlv_sideband_audio(s.tlv_sideband, -1, NULL, NULL);
-                    AugmaPctlAudioStatus st = { count ? 1 : 0, count };
+                    AugmaPctlAudioStatus st = { count ? audio_selection.index + 1 : 0, count };
                     (void)augma_reply_send(reply_fd, AUGMA_PCTL_AUDIO_STATUS, seq, &st, sizeof(st));
+                    reported_tlv_audio_count = count;
                 }
                 if (service && !s.tlv) {
                     int pause = 0;
