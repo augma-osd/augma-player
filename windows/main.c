@@ -38,14 +38,17 @@ static int recorded_audio_mode;
 static unsigned long sequence;
 static volatile LONG stopping;
 static volatile LONG render_stopping;
+static volatile LONG live_session;
 static HANDLE render_thread;
 static HANDLE render_ready;
 static int render_ready_result;
 static HINTERNET pending_net, pending_source;
-static unsigned char pending_prefix[65536];
+static unsigned char pending_prefix[131080];
 static DWORD pending_length;
+static unsigned long pending_url_sequence;
+static volatile LONG stream_error_sequence;
 
-struct url_input { HINTERNET net, source; unsigned char prefix[65536]; DWORD length, offset; struct ts_sideband *ts; };
+struct url_input { HINTERNET net, source; unsigned char prefix[131080]; DWORD length, offset; struct ts_sideband *ts; unsigned long seq; volatile LONG cancelled, reported; };
 static struct ts_sideband *new_ts(void)
 {
     struct ts_sideband *ts = ts_sideband_create(-1, 0, NULL, NULL);
@@ -66,6 +69,7 @@ static struct url_input *take_url(void)
 {
     struct url_input *u = calloc(1, sizeof(*u));
     u->net = pending_net; u->source = pending_source;
+    u->seq = pending_url_sequence;
     u->length = pending_length; memcpy(u->prefix, pending_prefix, pending_length);
     pending_net = pending_source = NULL; pending_length = 0;
     return u;
@@ -79,7 +83,18 @@ static int64_t url_read(void *arg, char *buf, uint64_t size)
         if (u->ts) ts_sideband_feed(u->ts, (const uint8_t *)buf, n);
         return n;
     }
-    if (!InternetReadFile(u->source, buf, size > 65536 ? 65536 : (DWORD)size, &n)) return -1;
+    if (!InternetReadFile(u->source, buf, size > 65536 ? 65536 : (DWORD)size, &n)) {
+        DWORD error = GetLastError();
+        if (!InterlockedCompareExchange(&u->cancelled, 0, 0) && !InterlockedExchange(&u->reported, 1)) {
+            InterlockedExchange(&stream_error_sequence, (LONG)u->seq);
+            printf("STREAM_ERROR %lu ERR_STREAM_OPEN Windows error %lu\n", u->seq, (unsigned long)error); fflush(stdout);
+        }
+        return -1;
+    }
+    if (!n && !InterlockedCompareExchange(&u->cancelled, 0, 0) && !InterlockedExchange(&u->reported, 1)) {
+        InterlockedExchange(&stream_error_sequence, (LONG)u->seq);
+        printf("STREAM_ERROR %lu ERR_STREAM_EOF live stream ended\n", u->seq); fflush(stdout);
+    }
     if (u->ts && n) ts_sideband_feed(u->ts, (const uint8_t *)buf, n);
     return n;
 }
@@ -87,7 +102,7 @@ static void url_close(void *arg)
 {
     struct url_input *u = arg; close_ts(u->ts); if (u->source) InternetCloseHandle(u->source); InternetCloseHandle(u->net); free(u);
 }
-static void url_cancel(void *arg) { struct url_input *u = arg; InternetCloseHandle(u->source); u->source = NULL; }
+static void url_cancel(void *arg) { struct url_input *u = arg; InterlockedExchange(&u->cancelled, 1); InternetCloseHandle(u->source); u->source = NULL; }
 static int url_open_stream(void *unused, char *uri, mpv_stream_cb_info *info)
 {
     (void)unused; (void)uri;
@@ -170,32 +185,8 @@ static void ts_next_audio(void)
     LeaveCriticalSection(&ts_lock);
 }
 
-static int detect_tlv(const char *name, int url, unsigned long seq)
+static int detect_format(const unsigned char *data, DWORD n)
 {
-    wchar_t path[8192]; unsigned char data[65536]; DWORD n = 0;
-    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, path, 8192)) return -1;
-    if (url) {
-        HINTERNET net = InternetOpenW(L"augma-player", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
-        if (!net) { printf("STREAM_ERROR %lu ERR_NETWORK Windows error %lu\n", seq, (unsigned long)GetLastError()); fflush(stdout); return -2; }
-        HINTERNET source = InternetOpenUrlW(net, path, NULL, 0, INTERNET_FLAG_NO_CACHE_WRITE, 0);
-        if (!source) { DWORD error = GetLastError(); InternetCloseHandle(net); printf("STREAM_ERROR %lu ERR_NETWORK Windows error %lu\n", seq, (unsigned long)error); fflush(stdout); return -2; }
-        DWORD status = 0, status_size = sizeof(status);
-        if (HttpQueryInfoW(source, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &status, &status_size, NULL) && status >= 400) {
-            InternetCloseHandle(source); InternetCloseHandle(net);
-            printf("STREAM_ERROR %lu ERR_HTTP HTTP %lu\n", seq, (unsigned long)status); fflush(stdout); return -2;
-        }
-        BOOL ok = TRUE; DWORD got;
-        while (n < 4096 && (ok = InternetReadFile(source, data + n, sizeof(data) - n, &got)) && got) n += got;
-        if (!ok) { DWORD error = GetLastError(); InternetCloseHandle(source); InternetCloseHandle(net); printf("STREAM_ERROR %lu ERR_NETWORK Windows error %lu\n", seq, (unsigned long)error); fflush(stdout); return -2; }
-        pending_net = net; pending_source = source; pending_length = n;
-        memcpy(pending_prefix, data, n);
-    } else {
-        int fd = _wopen(path, _O_RDONLY | _O_BINARY);
-        if (fd < 0) return -1;
-        int r = _read(fd, data, sizeof(data)); _close(fd);
-        if (r < 0) return -1;
-        n = (DWORD)r;
-    }
     for (DWORD i = 0; i + 376 < n; i++) {
         if (data[i] == 0x47 && data[i+188] == 0x47 && data[i+376] == 0x47) return 0;
         if (data[i] == 0x7f && (data[i+1] == 1 || data[i+1] == 2 || data[i+1] == 3 || data[i+1] == 0xfe || data[i+1] == 0xff)) {
@@ -204,6 +195,42 @@ static int detect_tlv(const char *name, int url, unsigned long seq)
         }
     }
     return -1;
+}
+
+static int detect_tlv(const char *name, int url, unsigned long seq)
+{
+    wchar_t path[8192]; unsigned char data[131080]; DWORD n = 0;
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, path, 8192)) return -1;
+    if (url) {
+        HINTERNET net = InternetOpenW(L"augma-player", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
+        if (!net) { printf("STREAM_ERROR %lu ERR_TUNER_UNREACHABLE Windows error %lu\n", seq, (unsigned long)GetLastError()); fflush(stdout); return -2; }
+        HINTERNET source = InternetOpenUrlW(net, path, NULL, 0, INTERNET_FLAG_NO_CACHE_WRITE, 0);
+        if (!source) { DWORD error = GetLastError(); InternetCloseHandle(net); printf("STREAM_ERROR %lu ERR_TUNER_UNREACHABLE Windows error %lu\n", seq, (unsigned long)error); fflush(stdout); return -2; }
+        DWORD status = 0, status_size = sizeof(status);
+        if (HttpQueryInfoW(source, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &status, &status_size, NULL) && status >= 400) {
+            InternetCloseHandle(source); InternetCloseHandle(net);
+            const char *code = status == 503 ? "ERR_NO_TUNER_AVAILABLE" : status == 404 ? "ERR_CH_NOT_FOUND" : "ERR_TUNER_HTTP";
+            printf("STREAM_ERROR %lu %s HTTP %lu\n", seq, code, (unsigned long)status); fflush(stdout); return -2;
+        }
+        BOOL ok = TRUE; DWORD got; int detected = -1;
+        while (n < sizeof(data) && detected < 0 && (ok = InternetReadFile(source, data + n, sizeof(data) - n, &got)) && got) {
+            n += got;
+            detected = detect_format(data, n);
+        }
+        if (!ok) { DWORD error = GetLastError(); InternetCloseHandle(source); InternetCloseHandle(net); printf("STREAM_ERROR %lu ERR_STREAM_OPEN Windows error %lu\n", seq, (unsigned long)error); fflush(stdout); return -2; }
+        if (!n) { InternetCloseHandle(source); InternetCloseHandle(net); printf("STREAM_ERROR %lu ERR_NO_SIGNAL no broadcast data received from tuner\n", seq); fflush(stdout); return -2; }
+        if (detected < 0) { InternetCloseHandle(source); InternetCloseHandle(net); printf("STREAM_ERROR %lu ERR_STREAM_FORMAT_UNSUPPORTED unrecognized transport stream\n", seq); fflush(stdout); return -2; }
+        pending_net = net; pending_source = source; pending_length = n; pending_url_sequence = seq;
+        memcpy(pending_prefix, data, n);
+        return detected;
+    } else {
+        int fd = _wopen(path, _O_RDONLY | _O_BINARY);
+        if (fd < 0) return -1;
+        int r = _read(fd, data, sizeof(data)); _close(fd);
+        if (r < 0) return -1;
+        n = (DWORD)r;
+    }
+    return detect_format(data, n);
 }
 
 static double timeline_duration(void *ctx) { (void)ctx; return recording ? recorded_tlv_duration(recording) : 0; }
@@ -224,13 +251,24 @@ static DWORD WINAPI render_window(void *unused)
         struct recording_timeline timeline = {NULL, timeline_duration, timeline_position, timeline_seek};
         desktop_set_timeline(r, &timeline);
     }
-    int first = 0;
+    int first = 0, stalled = 0;
+    ULONGLONG last_frame = GetTickCount64();
     while (!InterlockedCompareExchange(&render_stopping, 0, 0)) {
         int result = desktop_dispatch(r, 20);
-        if (result > 0 && !first) {
+        if (result > 0) {
+            last_frame = GetTickCount64();
             EnterCriticalSection(&lock);
-            if (sequence) { printf("FIRST_FRAME %lu\n", sequence); fflush(stdout); }
-            LeaveCriticalSection(&lock); first = 1;
+            if (sequence && !first) { printf("FIRST_FRAME %lu\n", sequence); fflush(stdout); }
+            if (sequence && stalled) { printf("VIDEO_RESUMED %lu\n", sequence); fflush(stdout); }
+            LeaveCriticalSection(&lock); first = 1; stalled = 0;
+        } else if (first && InterlockedCompareExchange(&live_session, 0, 0)) {
+            int paused = 0;
+            if (get_property(player, "pause", MPV_FORMAT_FLAG, &paused) >= 0 && paused) last_frame = GetTickCount64();
+            else if (!stalled && GetTickCount64() - last_frame >= 2000) {
+                EnterCriticalSection(&lock);
+                if (sequence) { printf("VIDEO_STALLED %lu\n", sequence); fflush(stdout); stalled = 1; }
+                LeaveCriticalSection(&lock);
+            }
         }
         if (result == -2) {
             EnterCriticalSection(&lock);
@@ -399,7 +437,8 @@ static DWORD WINAPI events(void *unused)
                 LeaveCriticalSection(&lock);
                 continue;
             }
-            if (sequence && end->reason == MPV_END_FILE_REASON_ERROR) {
+            if (sequence && end->reason == MPV_END_FILE_REASON_ERROR &&
+                (unsigned long)InterlockedCompareExchange(&stream_error_sequence, 0, 0) != sequence) {
                 fprintf(stderr, "mpv end-file error %d\n", end->error);
                 printf("ERROR %lu\n", sequence);
             }
@@ -496,6 +535,12 @@ int main(void)
             } else if (is_url) {
                 int detected = detect_tlv(line + offset, 1, seq);
                 if (detected < 0) { if (detected == -1) { printf("ERROR %lu\n", seq); fflush(stdout); } continue; }
+                if ((detected == 1) != (!strcmp(format, "tlv"))) {
+                    InternetCloseHandle(pending_source); InternetCloseHandle(pending_net);
+                    pending_source = pending_net = NULL; pending_length = 0;
+                    printf("STREAM_ERROR %lu ERR_STREAM_FORMAT_UNSUPPORTED stream format does not match request\n", seq); fflush(stdout);
+                    continue;
+                }
             }
             if (render_thread) { InterlockedExchange(&render_stopping, 1); WaitForSingleObject(render_thread, INFINITE); CloseHandle(render_thread); render_thread = NULL; }
             EnterCriticalSection(&lock);
@@ -515,6 +560,7 @@ int main(void)
                 recorded_audio_mode = 0;
             } else recording = NULL;
             InterlockedExchange(&render_stopping, 0);
+            InterlockedExchange(&live_session, is_url);
             render_thread = CreateThread(NULL, 0, render_window, NULL, 0, NULL);
             WaitForSingleObject(render_ready, INFINITE);
             if (!render_ready_result) {

@@ -18,6 +18,8 @@ For TS, the audio control uses broadcast component metadata to switch tracks
 and dual-mono channels.
 After switching, the launcher receives the selected audio track and channel
 mode from the player.
+During live playback the launcher receives interruption and recovery events
+when video presentation stops and resumes.
 
 Use Setup if you want Start menu, uninstallation and selectable Explorer
 file associations; the portable ZIP does not modify the registry.

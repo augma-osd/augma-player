@@ -541,6 +541,7 @@ int run_session_worker(int control_fd, int reply_fd)
 
     result = 0;
     int first = 0, stalled = 0;
+    int program_selected = !service || s.tlv;
     int64_t last = now_us(), clock_next = 0, scrambled_since = 0;
     struct audio_selection audio_selection = {0};
     int pending_audio = -1;
@@ -710,7 +711,7 @@ int run_session_worker(int control_fd, int reply_fd)
             }
         }
 
-        if (frame) {
+        if (frame && program_selected) {
             last = now_us();
             if (!first) {
                 first = 1;
@@ -741,6 +742,7 @@ int run_session_worker(int control_fd, int reply_fd)
                     result = 1;
                     goto done;
                 }
+                program_selected = 1;
                 if (!s.tlv) {
                     audio_report_initial(&audio_selection, s.sideband, reply_fd, seq);
                 } else {

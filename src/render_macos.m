@@ -9,6 +9,10 @@
 @end
 @implementation DesktopVideoView
 - (void)mouseDown:(NSEvent *)event {
+    if (event.clickCount == 2) {
+        [self.window toggleFullScreen:nil];
+        return;
+    }
     if (!(self.window.styleMask & NSWindowStyleMaskFullScreen))
         [self.window performWindowDragWithEvent:event];
 }
