@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 struct tlv_sideband;
+void tlv_sideband_catch_up(struct tlv_sideband *, unsigned service_id);
 struct tlv_sideband *tlv_sideband_create(int event_fd, AugmaFeed *feed);
 void tlv_sideband_feed(struct tlv_sideband *, const uint8_t *, size_t);
 int tlv_sideband_first_audio_dual(struct tlv_sideband *);

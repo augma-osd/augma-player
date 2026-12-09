@@ -19,6 +19,8 @@ struct tlv_sideband {
     size_t scan_cap;
     struct { uint64_t id; uint16_t packet; int dual; } audio[16];
     int audio_count;
+    int reset_pending;
+    uint16_t reset_service;
 };
 
 static uint16_t rd_be16(const uint8_t *p)
@@ -252,8 +254,30 @@ struct tlv_sideband *tlv_sideband_create(int fd, AugmaFeed *feed)
 }
 void tlv_sideband_feed(struct tlv_sideband *s, const uint8_t *data, size_t size)
 {
+    pthread_mutex_lock(&s->mu);
+    int reset = s->reset_pending;
+    uint16_t sid = s->reset_service;
+    s->reset_pending = 0;
+    if (reset) s->audio_count = 0;
+    pthread_mutex_unlock(&s->mu);
+    if (reset) {
+        if (s->fd >= 0) {
+            AugmaSidebandHdr h = {AUGMA_SB_RESET, sizeof(sid)};
+            (void)augma_sideband_write(s->fd, &h, sizeof(h));
+            (void)augma_sideband_write(s->fd, &sid, sizeof(sid));
+        }
+        aribtlv_demuxer_reset(s->demux);
+        s->scan_len = 0;
+    }
     scan_tlv_scrambling(s, data, size);
     aribtlv_demuxer_push(s->demux, data, size);
+}
+void tlv_sideband_catch_up(struct tlv_sideband *s, unsigned service_id)
+{
+    pthread_mutex_lock(&s->mu);
+    s->reset_service = (uint16_t)service_id;
+    s->reset_pending = 1;
+    pthread_mutex_unlock(&s->mu);
 }
 void tlv_sideband_scrambling(struct tlv_sideband *s, uint64_t *scrambled_pkts, uint64_t *clear_pkts)
 {

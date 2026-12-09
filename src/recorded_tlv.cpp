@@ -127,8 +127,8 @@ struct recorded_tlv : aribtlv::Sink, tlvdemux::MseSink {
             if (target != audio_tracks.end() && mux->switchAudioTrack(target->second, *audio_pts)) {
                 audio = target->second;
                 selected_audio_packet = packet;
-                switched_audio = packet;
                 requested_audio = -1;
+                switched_audio = packet;
             }
         }
     }

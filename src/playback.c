@@ -459,6 +459,7 @@ int run_session_worker(int control_fd, int reply_fd)
     struct audio_selection audio_selection = {0};
     int pending_audio = -1;
     int reported_tlv_audio_count = -1;
+    int catchup_pending = 0;
 
     for (;;) {
         if (s.seek_pending) {
@@ -586,7 +587,7 @@ int run_session_worker(int control_fd, int reply_fd)
                 (void)augma_reply_send(reply_fd, AUGMA_PCTL_CLOCK, seq, &clk, sizeof(clk));
             }
             clock_next = now + 250000;
-            if (live) live_catch_up(mpv);
+            if (live && !catchup_pending && live_catch_up(mpv)) catchup_pending = 1;
             if (live && !first) {
                 uint64_t scrambled = 0, clear = 0;
                 if (s.tlv && s.tlv_sideband) tlv_sideband_scrambling(s.tlv_sideband, &scrambled, &clear);
@@ -626,6 +627,15 @@ int run_session_worker(int control_fd, int reply_fd)
 
         mpv_event *ev;
         while ((ev = mpv_wait_event(mpv, 0))->event_id != MPV_EVENT_NONE) {
+            if (ev->event_id == MPV_EVENT_COMMAND_REPLY &&
+                ev->reply_userdata == LIVE_CATCH_UP_REPLY && ev->error < 0)
+                catchup_pending = 0;
+            if (ev->event_id == MPV_EVENT_SEEK && catchup_pending) {
+                catchup_pending = 0;
+                augma_feed_reset(feed, false);
+                if (s.tlv) tlv_sideband_catch_up(s.tlv_sideband, (unsigned)service);
+                else ts_sideband_catch_up(s.sideband, (unsigned)service);
+            }
             if (ev->event_id == MPV_EVENT_FILE_LOADED) {
                 if (!s.tlv && select_program(mpv, s.sideband, service) < 0) {
                     result = 1;

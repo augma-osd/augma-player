@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <stddef.h>
 struct ts_sideband;
+void ts_sideband_catch_up(struct ts_sideband *, unsigned service_id);
 struct ts_sideband *ts_sideband_create(int event_fd, unsigned service_id, void (*broadcast)(void *, const uint8_t *, size_t), void *opaque);
 void ts_sideband_feed(struct ts_sideband *, const uint8_t *, size_t);
 void ts_sideband_destroy(struct ts_sideband *);

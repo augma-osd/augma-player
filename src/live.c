@@ -10,13 +10,14 @@ static mpv_node *member(mpv_node *node, const char *key)
     return 0;
 }
 
-void live_catch_up(mpv_handle *mpv)
+int live_catch_up(mpv_handle *mpv)
 {
     mpv_node state;
     double position;
+    int result = 0;
     if (mpv_get_property(mpv, "time-pos", MPV_FORMAT_DOUBLE, &position) < 0 ||
         mpv_get_property(mpv, "demuxer-cache-state", MPV_FORMAT_NODE, &state) < 0)
-        return;
+        return 0;
     mpv_node *ranges = member(&state, "seekable-ranges");
     if (ranges && ranges->format == MPV_FORMAT_NODE_ARRAY) {
         for (int i = 0; i < ranges->u.list->num; i++) {
@@ -28,10 +29,11 @@ void live_catch_up(mpv_handle *mpv)
                 char target[48];
                 snprintf(target, sizeof(target), "%.6f", end->u.double_ - 0.25);
                 const char *command[] = { "seek", target, "absolute+exact", NULL };
-                mpv_command_async(mpv, 0, command);
+                result = mpv_command_async(mpv, LIVE_CATCH_UP_REPLY, command) >= 0;
                 break;
             }
         }
     }
     mpv_free_node_contents(&state);
+    return result;
 }

@@ -16,6 +16,7 @@ struct ts_sideband {
     uint8_t	    packet[188];
     size_t	    fill;
     pthread_mutex_t mutex;
+    int reset_pending;
     unsigned	    audio[16], tags[16], dual[16], audio_count;
     uint8_t	    pes[65536];
     size_t	    pn, expected;
@@ -325,6 +326,25 @@ struct ts_sideband *ts_sideband_create(int fd, unsigned sid, void (*broadcast) (
 }
 void		ts_sideband_feed(struct ts_sideband *s, const uint8_t * p, size_t n){
     pthread_mutex_lock(&s->mutex);
+    if (s->reset_pending) {
+        uint16_t sid = (uint16_t)s->sid;
+        AugmaSidebandHdr h = {AUGMA_SB_RESET, sizeof(sid)};
+        if (s->fd >= 0) {
+            (void)augma_sideband_write(s->fd, &h, sizeof(h));
+            (void)augma_sideband_write(s->fd, &sid, sizeof(sid));
+        }
+        memset(&s->pat, 0, sizeof(s->pat));
+        memset(&s->map, 0, sizeof(s->map));
+        memset(&s->eit, 0, sizeof(s->eit));
+        s->program = s->pmt = s->caption = s->pcr = s->video = 0;
+        s->audio_count = 0;
+        memset(s->data, 0, sizeof(s->data));
+        s->pn = s->expected = s->fill = 0;
+        s->cc = -1;
+        s->have_pts = 0;
+        s->epoch = 0;
+        s->reset_pending = 0;
+    }
     while (n) {
 	if (!s->fill && *p != 0x47) {
 	    p++;
@@ -342,6 +362,13 @@ void		ts_sideband_feed(struct ts_sideband *s, const uint8_t * p, size_t n){
 	    s->fill = 0;
 	}
     } pthread_mutex_unlock(&s->mutex);
+}
+void ts_sideband_catch_up(struct ts_sideband *s, unsigned service_id)
+{
+    pthread_mutex_lock(&s->mutex);
+    s->sid = service_id;
+    s->reset_pending = 1;
+    pthread_mutex_unlock(&s->mutex);
 }
 void		ts_sideband_destroy(struct ts_sideband *s){
     if (s && s->pn && !s->expected && s->fd >= 0)

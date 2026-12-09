@@ -59,5 +59,6 @@ clears the video framebuffer to black without altering surface geometry).
 The generic backend reports a fresh libmpv frame after a successful EGL
 swap. This is a compositor submission, not a physical-display timestamp.
 Live catch-up seeks forward within libmpv's available demux cache when
-playback trails the cache end by two seconds. It does not reproduce the
+playback trails the cache end by two seconds. A catch-up resets broadcast
+sideband state and rediscovers captions and data. It does not reproduce the
 XCode6 decoder's access-unit replay filter or its per-queue arrival timer.
